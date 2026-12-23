@@ -48,7 +48,10 @@ pub fn discover_devices(timeout: Duration) -> Vec<DiscoveredDevice> {
     while Instant::now() < deadline {
         if Instant::now() >= next_broadcast {
             for target in &targets {
-                let _ = socket.send_to(&request[..request_len], SocketAddr::from((*target, DISCOVERY_PORT)));
+                let _ = socket.send_to(
+                    &request[..request_len],
+                    SocketAddr::from((*target, DISCOVERY_PORT)),
+                );
             }
             next_broadcast = Instant::now() + Duration::from_millis(220);
         }
@@ -57,7 +60,9 @@ pub fn discover_devices(timeout: Duration) -> Vec<DiscoveredDevice> {
                 let SocketAddr::V4(source_v4) = source else {
                     continue;
                 };
-                let Ok(DiscoveryPacket::Response { data_port, name }) = parse_discovery_packet(&buf[..len]) else {
+                let Ok(DiscoveryPacket::Response { data_port, name }) =
+                    parse_discovery_packet(&buf[..len])
+                else {
                     continue;
                 };
                 if data_port == 0 {

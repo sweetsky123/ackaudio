@@ -18,18 +18,16 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Com::StructuredStorage::{
-    PropVariantClear, PropVariantToStringAlloc,
-};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{PCWSTR, PWSTR};
@@ -197,13 +195,14 @@ fn random_stream_id() -> u32 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let pid = u32::from(std::process::id());
+    let pid = std::process::id();
     let mixed = (nanos as u32) ^ ((nanos >> 32) as u32).rotate_left(13) ^ pid.rotate_left(7);
     if mixed == 0 { 1 } else { mixed }
 }
 
 fn run_sender(request: CaptureRequest, shared: &SenderShared) -> Result<(), String> {
-    let socket = UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| format!("创建 UDP 套接字失败: {e}"))?;
+    let socket =
+        UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| format!("创建 UDP 套接字失败: {e}"))?;
     // 非阻塞发送。网络拥塞时丢弃当前包，避免采集线程堆积延迟。
     socket
         .set_nonblocking(true)
@@ -225,7 +224,8 @@ unsafe fn capture_loop(
             .map_err(|e| format!("打开音频设备枚举器失败: {e}"))?;
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
         .map_err(|e| format!("没有可用的默认播放设备: {e}"))?;
-    let device_name = unsafe { endpoint_name(&device) }.unwrap_or_else(|| "默认播放设备".to_owned());
+    let device_name =
+        unsafe { endpoint_name(&device) }.unwrap_or_else(|| "默认播放设备".to_owned());
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("激活回环采集失败: {e}"))?;
 
@@ -236,7 +236,11 @@ unsafe fn capture_loop(
     let mut default_period = 0i64;
     let mut min_period = 0i64;
     let _ = unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) };
-    let period = if default_period > 0 { default_period } else { 10 * HNS_PER_MS };
+    let period = if default_period > 0 {
+        default_period
+    } else {
+        10 * HNS_PER_MS
+    };
     let target_buffer = LOOPBACK_BUFFER_MS * HNS_PER_MS;
     let periods = (target_buffer + period - 1) / period;
     let buffer_duration = (periods * period).max(period * 2);
@@ -259,7 +263,8 @@ unsafe fn capture_loop(
             let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
                 .map_err(|e| format!("创建音频事件失败: {e}"))?;
             let guard = EventGuard(handle);
-            unsafe { client.SetEventHandle(handle) }.map_err(|e| format!("绑定音频事件失败: {e}"))?;
+            unsafe { client.SetEventHandle(handle) }
+                .map_err(|e| format!("绑定音频事件失败: {e}"))?;
             event = Some(guard);
             event_mode = true;
         }
@@ -278,9 +283,13 @@ unsafe fn capture_loop(
         }
     }
 
-    let capture: IAudioCaptureClient = unsafe { client.GetService() }
-        .map_err(|e| format!("获取采集接口失败: {e}"))?;
-    let _timer = if event_mode { None } else { Some(TimerGuard::new(1)) };
+    let capture: IAudioCaptureClient =
+        unsafe { client.GetService() }.map_err(|e| format!("获取采集接口失败: {e}"))?;
+    let _timer = if event_mode {
+        None
+    } else {
+        Some(TimerGuard::new(1))
+    };
     unsafe { client.Start() }.map_err(|e| format!("启动音频采集失败: {e}"))?;
 
     let mut pipeline = AudioPipeline::new(format.sample_rate, request.config);
@@ -321,7 +330,9 @@ unsafe fn capture_loop(
             let mut data: *mut u8 = ptr::null_mut();
             let mut frames = 0u32;
             let mut flags = 0u32;
-            if let Err(e) = unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) } {
+            if let Err(e) =
+                unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
+            {
                 break 'capture Err(format!("获取采集数据失败: {e}"));
             }
             let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
@@ -350,7 +361,9 @@ unsafe fn capture_loop(
                 shared,
                 &mut packet_buf,
             );
-            shared.frames.fetch_add(u64::from(frames), Ordering::Relaxed);
+            shared
+                .frames
+                .fetch_add(u64::from(frames), Ordering::Relaxed);
         }
     };
 
@@ -381,7 +394,9 @@ fn drain_packets(
 ) {
     while pending.len() >= SAMPLES_PER_PACKET {
         let frames = &pending[..SAMPLES_PER_PACKET];
-        let Ok(len) = encode_audio_packet(packet_buf, stream_id, *sequence, *timestamp_frames, frames) else {
+        let Ok(len) =
+            encode_audio_packet(packet_buf, stream_id, *sequence, *timestamp_frames, frames)
+        else {
             pending.drain(..SAMPLES_PER_PACKET);
             continue;
         };
@@ -409,9 +424,13 @@ impl ComGuard {
     fn new() -> Result<Self, String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
-            Ok(Self { should_uninitialize: true })
+            Ok(Self {
+                should_uninitialize: true,
+            })
         } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self { should_uninitialize: false })
+            Ok(Self {
+                should_uninitialize: false,
+            })
         } else {
             Err(format!("COM 初始化失败: {hr:?}"))
         }
@@ -465,7 +484,9 @@ unsafe fn endpoint_name(device: &IMMDevice) -> Option<String> {
     let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
     let mut value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
     let result = unsafe {
-        let text = PropVariantToStringAlloc(&value).ok().and_then(|pw: PWSTR| pw.to_string().ok());
+        let text = PropVariantToStringAlloc(&value)
+            .ok()
+            .and_then(|pw: PWSTR| pw.to_string().ok());
         let _ = PropVariantClear(&mut value);
         text
     };
@@ -586,7 +607,7 @@ impl PcmConverter {
         let mut scratch = [0.0f32; MAX_CAPTURE_CHANNELS];
         for frame in 0..frames {
             let base = frame * bytes_per_frame;
-            if channels >= 2 && channels <= MAX_CAPTURE_CHANNELS {
+            if (2..=MAX_CAPTURE_CHANNELS).contains(&channels) {
                 for (ch, slot) in scratch.iter_mut().take(channels).enumerate() {
                     *slot = read_sample(data, base, ch, &self.format);
                 }
@@ -617,19 +638,34 @@ fn read_sample(data: &[u8], frame_base: usize, channel: usize, format: &WasapiFo
     }
     match format.kind {
         SampleKind::Float32 => {
-            let raw = f32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]);
-            if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 }
+            let raw = f32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            if raw.is_finite() {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
         }
         SampleKind::Pcm16 => {
             let raw = i16::from_le_bytes([data[offset], data[offset + 1]]);
             raw as f32 / 32_768.0
         }
         SampleKind::Pcm24 => {
-            let raw = i32::from_le_bytes([0, data[offset], data[offset + 1], data[offset + 2]]) >> 8;
+            let raw =
+                i32::from_le_bytes([0, data[offset], data[offset + 1], data[offset + 2]]) >> 8;
             raw as f32 / 8_388_608.0
         }
         SampleKind::Pcm32 => {
-            let raw = i32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]);
+            let raw = i32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
             raw as f32 / 2_147_483_648.0
         }
     }

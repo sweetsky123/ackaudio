@@ -40,6 +40,7 @@ pub struct SenderApp {
 impl SenderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let saved = config::load();
+        install_chinese_font(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = Self {
             target_ip: saved.target_ip.clone(),
@@ -70,7 +71,11 @@ impl SenderApp {
     fn persist_config(&mut self) {
         let config = AppConfig {
             target_ip: self.target_ip.trim().to_owned(),
-            target_port: self.target_port.trim().parse().unwrap_or(ackaudio_proto::AUDIO_PORT),
+            target_port: self
+                .target_port
+                .trim()
+                .parse()
+                .unwrap_or(ackaudio_proto::AUDIO_PORT),
             preset: self.preset.key().to_owned(),
             crossfeed: self.crossfeed,
             limiter: self.limiter,
@@ -166,7 +171,10 @@ impl SenderApp {
             let snapshot = sender.snapshot();
             if snapshot.state == SenderState::Failed && !self.failure_logged {
                 self.failure_logged = true;
-                let message = snapshot.error.clone().unwrap_or_else(|| "未知错误".to_owned());
+                let message = snapshot
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "未知错误".to_owned());
                 self.logs.push_back(format!("采集失败: {message}"));
                 while self.logs.len() > 80 {
                     self.logs.pop_front();
@@ -175,7 +183,10 @@ impl SenderApp {
             self.snapshot = Some(snapshot);
         }
 
-        let active = self.snapshot.as_ref().is_some_and(SenderSnapshot::is_active);
+        let active = self
+            .snapshot
+            .as_ref()
+            .is_some_and(SenderSnapshot::is_active);
         if active || self.scanning {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -188,7 +199,10 @@ impl SenderApp {
         }
     }
 
-    fn status_view(state: SenderState, snapshot: Option<&SenderSnapshot>) -> (Color32, &'static str) {
+    fn status_view(
+        state: SenderState,
+        snapshot: Option<&SenderSnapshot>,
+    ) -> (Color32, &'static str) {
         match state {
             SenderState::Starting => (AMBER, "正在连接音频设备"),
             SenderState::Running => (GREEN, "正在传输"),
@@ -222,7 +236,11 @@ impl eframe::App for SenderApp {
         let snapshot = self.snapshot.clone();
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(20, 14)),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -270,20 +288,28 @@ impl eframe::App for SenderApp {
                                 if !self.devices.is_empty() {
                                     ui.label(RichText::new("点击选择设备").size(12.0).color(MUTED));
                                     for device in &self.devices {
-                                        let selected = self.target_ip.trim() == device.ip.to_string()
+                                        let selected = self.target_ip.trim()
+                                            == device.ip.to_string()
                                             && self.target_port.trim() == device.port.to_string();
-                                        let text = format!("{}    {}", device.name, device.address_text());
+                                        let text =
+                                            format!("{}    {}", device.name, device.address_text());
                                         if ui.selectable_label(selected, text).clicked() {
                                             picked_device = Some(device.clone());
                                         }
                                     }
                                 } else if self.scanning {
-                                    ui.label(RichText::new("正在搜索同一 Wi-Fi 下的接收端").size(12.0).color(MUTED));
+                                    ui.label(
+                                        RichText::new("正在搜索同一 Wi-Fi 下的接收端")
+                                            .size(12.0)
+                                            .color(MUTED),
+                                    );
                                 } else if self.searched_once {
                                     ui.label(
-                                        RichText::new("没有发现设备，可手动填写手机界面显示的 IP 和端口")
-                                            .size(12.0)
-                                            .color(AMBER),
+                                        RichText::new(
+                                            "没有发现设备，可手动填写手机界面显示的 IP 和端口",
+                                        )
+                                        .size(12.0)
+                                        .color(AMBER),
                                     );
                                 } else {
                                     ui.label(
@@ -304,7 +330,11 @@ impl eframe::App for SenderApp {
                                         .width(150.0)
                                         .show_ui(ui, |ui| {
                                             for preset in EqPreset::ALL {
-                                                ui.selectable_value(&mut self.preset, preset, preset.label());
+                                                ui.selectable_value(
+                                                    &mut self.preset,
+                                                    preset,
+                                                    preset.label(),
+                                                );
                                             }
                                         });
                                 });
@@ -315,15 +345,18 @@ impl eframe::App for SenderApp {
                                     ui.checkbox(&mut self.limiter, "防削波限幅");
                                 });
                                 ui.label(
-                                    RichText::new("均衡、串音与限幅由 rockbox-dsp 处理。限幅有 3 ms 预读。")
-                                        .size(12.0)
-                                        .color(MUTED),
+                                    RichText::new(
+                                        "均衡、串音与限幅由 rockbox-dsp 处理。限幅有 3 ms 预读。",
+                                    )
+                                    .size(12.0)
+                                    .color(MUTED),
                                 );
                             });
                         });
 
                         card(ui, "传输状态", |ui| {
-                            let (dot_color, state_text) = Self::status_view(state, snapshot.as_ref());
+                            let (dot_color, state_text) =
+                                Self::status_view(state, snapshot.as_ref());
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("●").color(dot_color).size(14.0));
                                 ui.label(RichText::new(state_text).strong().color(TEXT));
@@ -332,64 +365,74 @@ impl eframe::App for SenderApp {
                                 }
                             });
                             ui.add_space(6.0);
-                            egui::Grid::new("sender_stats")
-                                .num_columns(2)
-                                .spacing(egui::vec2(18.0, 6.0))
-                                .show(ui, |ui| {
-                                    stat_row(ui, "输出格式", "48.0 kHz / 16 位 / 双声道");
-                                    stat_row(ui, "传输码率", "约 1536 kbps");
-                                    if let Some(snapshot) = &snapshot {
-                                        let device = if snapshot.device_name.is_empty() {
-                                            "等待采集设备".to_owned()
-                                        } else {
-                                            snapshot.device_name.clone()
-                                        };
-                                        stat_row(ui, "采集设备", &device);
-                                        let capture_format = if snapshot.capture_format.is_empty() {
-                                            "等待采集".to_owned()
-                                        } else {
-                                            format!(
-                                                "{} / {}",
-                                                snapshot.capture_format,
-                                                if snapshot.event_mode { "事件驱动" } else { "轮询" }
-                                            )
-                                        };
-                                        stat_row(ui, "系统混音", &capture_format);
-                                        stat_row(ui, "已发送", &format_bytes(snapshot.bytes));
-                                        stat_row(
-                                            ui,
-                                            "音频包",
-                                            &format!("{} 包，发送失败 {}", snapshot.packets, snapshot.send_errors),
-                                        );
-                                        stat_row(ui, "采集帧数", &snapshot.frames.to_string());
-                                    }
-                                });
-                            if state == SenderState::Failed {
-                                if let Some(message) = snapshot.as_ref().and_then(|s| s.error.as_ref()) {
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new(format!("错误: {message}")).color(RED));
+                            ui.vertical(|ui| {
+                                stat_row(ui, "输出格式", "48.0 kHz / 16 位 / 双声道");
+                                stat_row(ui, "传输码率", "约 1536 kbps");
+                                if let Some(snapshot) = &snapshot {
+                                    let device = if snapshot.device_name.is_empty() {
+                                        "等待采集设备".to_owned()
+                                    } else {
+                                        snapshot.device_name.clone()
+                                    };
+                                    stat_row(ui, "采集设备", &device);
+                                    let capture_format = if snapshot.capture_format.is_empty() {
+                                        "等待采集".to_owned()
+                                    } else {
+                                        format!(
+                                            "{} / {}",
+                                            snapshot.capture_format,
+                                            if snapshot.event_mode {
+                                                "事件驱动"
+                                            } else {
+                                                "轮询"
+                                            }
+                                        )
+                                    };
+                                    stat_row(ui, "系统混音", &capture_format);
+                                    stat_row(ui, "已发送", &format_bytes(snapshot.bytes));
+                                    stat_row(
+                                        ui,
+                                        "音频包",
+                                        &format!(
+                                            "{} 包，发送失败 {}",
+                                            snapshot.packets, snapshot.send_errors
+                                        ),
+                                    );
+                                    stat_row(ui, "采集帧数", &snapshot.frames.to_string());
                                 }
+                            });
+                            if state == SenderState::Failed
+                                && let Some(message) =
+                                    snapshot.as_ref().and_then(|s| s.error.as_ref())
+                            {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(format!("错误: {message}")).color(RED));
                             }
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 let start_button = egui::Button::new(
-                                    RichText::new("开始传输").strong().color(Color32::from_rgb(6, 30, 18)),
+                                    RichText::new("开始传输")
+                                        .strong()
+                                        .color(Color32::from_rgb(6, 30, 18)),
                                 )
                                 .fill(Color32::from_rgb(74, 222, 128))
                                 .min_size(egui::vec2(132.0, 38.0));
                                 if ui.add_enabled(!active, start_button).clicked() {
                                     start_clicked = true;
                                 }
-                                let stop_button = egui::Button::new(RichText::new("停止传输").color(TEXT))
-                                    .fill(Color32::from_rgb(127, 29, 29))
-                                    .min_size(egui::vec2(110.0, 38.0));
+                                let stop_button =
+                                    egui::Button::new(RichText::new("停止传输").color(TEXT))
+                                        .fill(Color32::from_rgb(127, 29, 29))
+                                        .min_size(egui::vec2(110.0, 38.0));
                                 if ui.add_enabled(active, stop_button).clicked() {
                                     stop_clicked = true;
                                 }
                                 ui.label(
-                                    RichText::new("延迟约为采集、5 ms 打包、手机抖动缓冲与输出缓冲之和")
-                                        .size(12.0)
-                                        .color(MUTED),
+                                    RichText::new(
+                                        "延迟约为采集、5 ms 打包、手机抖动缓冲与输出缓冲之和",
+                                    )
+                                    .size(12.0)
+                                    .color(MUTED),
                                 );
                             });
                         });
@@ -400,7 +443,9 @@ impl eframe::App for SenderApp {
                             .inner_margin(12.0)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(RichText::new("运行日志").size(13.0).strong().color(MUTED));
+                                ui.label(
+                                    RichText::new("运行日志").size(13.0).strong().color(MUTED),
+                                );
                                 ui.add_space(4.0);
                                 egui::ScrollArea::vertical()
                                     .max_height(120.0)
@@ -408,21 +453,33 @@ impl eframe::App for SenderApp {
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for line in &self.logs {
-                                            ui.label(RichText::new(line).monospace().size(12.0).color(MUTED));
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
                                         }
                                     });
                             });
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new(format!("配置保存位置: {}", config::config_path().display()))
-                                .size(11.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
+                            RichText::new(format!(
+                                "配置保存位置: {}",
+                                config::config_path().display()
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(100, 116, 139)),
                         );
 
                         if let Some(device) = picked_device {
                             self.target_ip = device.ip.to_string();
                             self.target_port = device.port.to_string();
-                            self.push_log(format!("已选择 {} {}", device.name, device.address_text()));
+                            self.push_log(format!(
+                                "已选择 {} {}",
+                                device.name,
+                                device.address_text()
+                            ));
                         }
                         if scan_clicked {
                             self.start_discovery();
@@ -436,6 +493,33 @@ impl eframe::App for SenderApp {
                     });
             });
     }
+}
+
+/// 直接读取系统字体文件，避免枚举系统字体时卡住首帧。
+fn install_chinese_font(ctx: &egui::Context) {
+    const CANDIDATES: [&str; 5] = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\Deng.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\msjh.ttc",
+    ];
+    let Some(bytes) = CANDIDATES.iter().find_map(|path| std::fs::read(path).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "chinese".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("chinese".to_owned());
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -454,9 +538,13 @@ fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)
 }
 
 fn stat_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).color(MUTED));
-    ui.label(RichText::new(value).color(TEXT));
-    ui.end_row();
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [88.0, 18.0],
+            egui::Label::new(RichText::new(label).color(MUTED)),
+        );
+        ui.label(RichText::new(value).color(TEXT));
+    });
 }
 
 fn format_bytes(bytes: u64) -> String {

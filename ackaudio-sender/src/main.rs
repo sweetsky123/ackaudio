@@ -11,8 +11,10 @@ fn main() -> eframe::Result {
     use eframe::egui;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(egui::vec2(760.0, 780.0))
-            .with_min_inner_size(egui::vec2(680.0, 640.0)),
+            .with_inner_size(egui::vec2(760.0, 700.0))
+            .with_min_inner_size(egui::vec2(680.0, 600.0)),
+        // 中文字体在应用内显式加载，不走系统字体枚举。
+        system_font_fallback: false,
         ..Default::default()
     };
     eframe::run_native(
