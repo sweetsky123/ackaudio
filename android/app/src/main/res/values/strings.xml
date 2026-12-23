@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AckAudio</string>
+    <string name="notification_channel_name">音频接收</string>
+    <string name="notification_channel_description">保持电脑音频在后台接收和播放</string>
+    <string name="notification_title">AckAudio 正在接收</string>
+    <string name="notification_text">电脑音频低延迟播放中</string>
+    <string name="notification_stop">停止</string>
+</resources>
