@@ -62,7 +62,14 @@ fn engine_start(port: u16, device_name: String, buffer_ms: u32) -> Result<(), i3
     let join = std::thread::Builder::new()
         .name("ackaudio-receiver".to_owned())
         .spawn(move || {
-            server::run(thread_shared, data, discovery, device_name, port, thread_stop);
+            server::run(
+                thread_shared,
+                data,
+                discovery,
+                device_name,
+                port,
+                thread_stop,
+            );
         })
         .map_err(|_| -3)?;
 
@@ -192,14 +199,9 @@ mod tests {
         let mut packet = vec![0u8; AUDIO_PACKET_LEN];
         let pcm = vec![100i16; SAMPLES_PER_PACKET];
         for seq in 0..3u32 {
-            let len = encode_audio_packet(
-                &mut packet,
-                99,
-                seq,
-                seq * FRAMES_PER_PACKET as u32,
-                &pcm,
-            )
-            .unwrap();
+            let len =
+                encode_audio_packet(&mut packet, 99, seq, seq * FRAMES_PER_PACKET as u32, &pcm)
+                    .unwrap();
             socket.send_to(&packet[..len], ("127.0.0.1", port)).unwrap();
         }
         let shared = current_shared().expect("接收核心已启动");

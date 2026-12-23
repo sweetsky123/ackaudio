@@ -68,7 +68,7 @@ impl JitterBuffer {
         pcm: &[i16],
         now: Instant,
     ) {
-        if pcm.len() < 2 || pcm.len() % 2 != 0 {
+        if pcm.len() < 2 || !pcm.len().is_multiple_of(2) {
             return;
         }
         let frames = pcm.len() / 2;
@@ -211,8 +211,10 @@ impl JitterBuffer {
         for i in 0..frames {
             let fade = 1.0 - (i as f32 + 1.0) / frames as f32;
             let factor = (gain * fade).clamp(0.0, 1.0);
-            self.samples.push_back((self.last_frame[0] as f32 * factor).round() as i16);
-            self.samples.push_back((self.last_frame[1] as f32 * factor).round() as i16);
+            self.samples
+                .push_back((self.last_frame[0] as f32 * factor).round() as i16);
+            self.samples
+                .push_back((self.last_frame[1] as f32 * factor).round() as i16);
         }
         self.conceal_gain *= 0.5;
         self.trim_overflow();

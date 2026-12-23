@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ackaudio_proto::{
-    CHANNELS, DISCOVERY_PACKET_MAX_LEN, FRAMES_PER_PACKET, DiscoveryPacket, SAMPLES_PER_PACKET,
+    CHANNELS, DISCOVERY_PACKET_MAX_LEN, DiscoveryPacket, FRAMES_PER_PACKET, SAMPLES_PER_PACKET,
     encode_discovery_response, parse_audio_packet, parse_discovery_packet, sanitize_name,
 };
 use tokio::net::UdpSocket as TokioUdpSocket;
@@ -93,7 +93,10 @@ pub fn run(
     data_port: u16,
     stop: Arc<AtomicBool>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(_) => {
             shared.stop();
@@ -122,29 +125,27 @@ pub fn run(
             tokio::select! {
                 biased;
                 result = data.recv_from(&mut data_buf) => {
-                    if let Ok((len, _source)) = result {
-                        if let Ok(packet) = parse_audio_packet(&data_buf[..len]) {
-                            let frames = usize::from(packet.header.frames);
-                            let samples = frames * CHANNELS;
-                            if frames <= FRAMES_PER_PACKET
-                                && samples <= pcm.len()
-                                && packet.decode_pcm(&mut pcm[..samples]).is_ok()
-                            {
-                                loop_shared.push(packet.header, &pcm[..samples]);
-                            }
+                    if let Ok((len, _source)) = result
+                        && let Ok(packet) = parse_audio_packet(&data_buf[..len])
+                    {
+                        let frames = usize::from(packet.header.frames);
+                        let samples = frames * CHANNELS;
+                        if frames <= FRAMES_PER_PACKET
+                            && samples <= pcm.len()
+                            && packet.decode_pcm(&mut pcm[..samples]).is_ok()
+                        {
+                            loop_shared.push(packet.header, &pcm[..samples]);
                         }
                     }
                 }
                 result = recv_discovery(discovery.as_ref(), &mut disc_buf) => {
-                    if let Some(Ok((len, source))) = result {
-                        if matches!(parse_discovery_packet(&disc_buf[..len]), Ok(DiscoveryPacket::Request)) {
-                            if let Some(socket) = discovery.as_ref() {
-                                let mut response = [0u8; DISCOVERY_PACKET_MAX_LEN];
-                                if let Ok(n) = encode_discovery_response(&mut response, data_port, &name) {
-                                    let _ = socket.send_to(&response[..n], source).await;
-                                }
-                            }
-                        }
+                    let mut response = [0u8; DISCOVERY_PACKET_MAX_LEN];
+                    if let Some(Ok((len, source))) = result
+                        && matches!(parse_discovery_packet(&disc_buf[..len]), Ok(DiscoveryPacket::Request))
+                        && let Some(socket) = discovery.as_ref()
+                        && let Ok(n) = encode_discovery_response(&mut response, data_port, &name)
+                    {
+                        let _ = socket.send_to(&response[..n], source).await;
                     }
                 }
                 _ = tick.tick() => {}
