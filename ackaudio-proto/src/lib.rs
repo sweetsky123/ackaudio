@@ -85,8 +85,11 @@ impl AudioPacket<'_> {
         if out.len() < samples {
             return Err(ProtocolError::BufferTooSmall);
         }
-        for (dst, chunk) in out[..samples].iter_mut().zip(self.payload.chunks_exact(2)) {
-            *dst = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for (dst, chunk) in out[..samples]
+            .iter_mut()
+            .zip(self.payload.as_chunks::<2>().0)
+        {
+            *dst = i16::from_le_bytes(*chunk);
         }
         Ok(samples)
     }
@@ -100,7 +103,7 @@ pub fn encode_audio_packet(
     timestamp_frames: u32,
     pcm: &[i16],
 ) -> Result<usize, ProtocolError> {
-    if pcm.len() > SAMPLES_PER_PACKET || pcm.len() % CHANNELS != 0 {
+    if pcm.len() > SAMPLES_PER_PACKET || !pcm.len().is_multiple_of(CHANNELS) {
         return Err(ProtocolError::BadPayloadLength);
     }
     let payload_bytes = pcm.len() * BYTES_PER_SAMPLE;
@@ -122,8 +125,13 @@ pub fn encode_audio_packet(
     buf[22..24].copy_from_slice(&(payload_bytes as u16).to_le_bytes());
     buf[24..28].fill(0);
 
-    for (dst, sample) in buf[AUDIO_HEADER_LEN..total].chunks_exact_mut(2).zip(pcm) {
-        dst.copy_from_slice(&sample.to_le_bytes());
+    for (dst, sample) in buf[AUDIO_HEADER_LEN..total]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(pcm)
+    {
+        *dst = sample.to_le_bytes();
     }
     Ok(total)
 }
@@ -279,11 +287,17 @@ mod tests {
         let pcm = vec![0i16; SAMPLES_PER_PACKET];
         let mut buf = vec![0u8; AUDIO_PACKET_LEN];
         let len = encode_audio_packet(&mut buf, 1, 1, 0, &pcm).unwrap();
-        assert_eq!(parse_audio_packet(&buf[..len - 2]), Err(ProtocolError::BadPayloadLength));
+        assert_eq!(
+            parse_audio_packet(&buf[..len - 2]),
+            Err(ProtocolError::BadPayloadLength)
+        );
         assert_eq!(parse_audio_packet(&buf[..10]), Err(ProtocolError::TooShort));
         let mut wrong_magic = buf.clone();
         wrong_magic[0] = b'X';
-        assert_eq!(parse_audio_packet(&wrong_magic), Err(ProtocolError::BadMagic));
+        assert_eq!(
+            parse_audio_packet(&wrong_magic),
+            Err(ProtocolError::BadMagic)
+        );
         assert_eq!(
             encode_audio_packet(&mut [0u8; 8], 1, 1, 0, &pcm),
             Err(ProtocolError::BufferTooSmall)
@@ -294,13 +308,19 @@ mod tests {
     fn discovery_round_trip() {
         let mut req = [0u8; DISCOVERY_HEADER_LEN];
         let len = encode_discovery_request(&mut req).unwrap();
-        assert_eq!(parse_discovery_packet(&req[..len]), Ok(DiscoveryPacket::Request));
+        assert_eq!(
+            parse_discovery_packet(&req[..len]),
+            Ok(DiscoveryPacket::Request)
+        );
 
         let mut buf = [0u8; DISCOVERY_PACKET_MAX_LEN];
         let len = encode_discovery_response(&mut buf, 47_800, "Pixel 9").unwrap();
         assert_eq!(
             parse_discovery_packet(&buf[..len]),
-            Ok(DiscoveryPacket::Response { data_port: 47_800, name: "Pixel 9" })
+            Ok(DiscoveryPacket::Response {
+                data_port: 47_800,
+                name: "Pixel 9"
+            })
         );
     }
 
@@ -310,6 +330,10 @@ mod tests {
         let clean = sanitize_name(&long);
         assert!(clean.len() <= MAX_DEVICE_NAME_BYTES);
         assert!(clean.is_char_boundary(clean.len()));
-        assert!(clean.chars().all(|c| c == '安' || c == '卓' || c == '设' || c == '备'));
+        assert!(
+            clean
+                .chars()
+                .all(|c| c == '安' || c == '卓' || c == '设' || c == '备')
+        );
     }
 }
