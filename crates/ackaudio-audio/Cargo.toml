@@ -1,0 +1,10 @@
+[package]
+name = "ackaudio-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AckAudio 音频处理管线，基于 rockbox-dsp"
+
+[dependencies]
+rockbox-dsp = "0.5.1"
