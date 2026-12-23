@@ -1,0 +1,9 @@
+[package]
+name = "ackaudio-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AckAudio 传输协议：音频包与局域网发现包"
+
+[dependencies]

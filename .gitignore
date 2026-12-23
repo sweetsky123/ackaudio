@@ -1,0 +1,11 @@
+/target/
+/logs/
+/config/
+/android/.gradle/
+/android/.idea/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/build/
+*.iml
+.DS_Store

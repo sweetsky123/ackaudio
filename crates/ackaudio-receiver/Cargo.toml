@@ -1,0 +1,16 @@
+[package]
+name = "ackaudio-receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AckAudio Android 接收核心"
+
+[lib]
+name = "ackaudio_receiver"
+crate-type = ["cdylib"]
+
+[dependencies]
+ackaudio-proto.workspace = true
+jni = "0.22.5"
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt", "time"] }
