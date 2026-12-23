@@ -1,19 +1,29 @@
-//! Windows 系统音频回环采集与 UDP 发送。
+//! Windows 系统音频回环采集与低延迟发送。
 //!
 //! 采集默认播放设备的回环数据，优先使用事件驱动，系统不支持时退回
-//! 2 ms 轮询。音频随后经过 rockbox-dsp 管线并按 5 ms 打包发送。
+//! 2 ms 轮询。音频经过 rockbox-dsp 管线并按 5 ms 打包，可通过 UDP
+//! 发往 Wi-Fi，也可通过 adb forward 的 TCP 连接发往 USB。
+//!
+//! # Unsafe 代码说明
+//! WASAPI、COM 与事件句柄只能通过系统 FFI 调用，标准库没有等价的安全封装。
+//! 所有 FFI 调用集中在 `capture.rs`，句柄由 RAII 守卫释放；唯一的裸指针切片
+//! 来自 `GetBuffer` 返回的连续帧缓冲，使用前校验非空和长度上限。
 
-use std::net::{SocketAddr, UdpSocket};
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ackaudio_audio::{AudioPipeline, PipelineConfig};
 use ackaudio_proto::{
     AUDIO_PACKET_LEN, CHANNELS, FRAMES_PER_PACKET, SAMPLES_PER_PACKET, encode_audio_packet,
 };
+
+use crate::adb::AdbForward;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
@@ -30,12 +40,12 @@ use windows::Win32::System::Com::{
     CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 const LOOPBACK_BUFFER_MS: i64 = 50;
 const HNS_PER_MS: i64 = 10_000;
-const SILENT_FRAME_BATCH: usize = 2048;
 const MAX_CAPTURE_CHANNELS: usize = 8;
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SenderState {
@@ -48,6 +58,7 @@ pub enum SenderState {
 #[derive(Debug, Clone)]
 pub struct SenderSnapshot {
     pub state: SenderState,
+    pub link: String,
     pub device_name: String,
     pub capture_format: String,
     pub event_mode: bool,
@@ -59,19 +70,37 @@ pub struct SenderSnapshot {
 }
 
 impl SenderSnapshot {
+    #[must_use]
     pub fn is_active(&self) -> bool {
         matches!(self.state, SenderState::Starting | SenderState::Running)
     }
 }
 
 #[derive(Debug, Clone)]
+pub enum OutputTarget {
+    Wifi { target: SocketAddr },
+    Usb { adb_path: PathBuf, serial: String },
+}
+
+impl OutputTarget {
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Wifi { .. } => "Wi-Fi",
+            Self::Usb { .. } => "USB 数据线",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CaptureRequest {
-    pub target: SocketAddr,
+    pub output: OutputTarget,
     pub config: PipelineConfig,
 }
 
 struct StatusInfo {
     state: SenderState,
+    link: String,
     device_name: String,
     capture_format: String,
     event_mode: bool,
@@ -97,6 +126,7 @@ impl SenderShared {
             send_errors: AtomicU64::new(0),
             status: Mutex::new(StatusInfo {
                 state: SenderState::Starting,
+                link: String::new(),
                 device_name: String::new(),
                 capture_format: String::new(),
                 event_mode: false,
@@ -105,32 +135,54 @@ impl SenderShared {
         }
     }
 
-    fn set_running(&self, device_name: String, capture_format: String, event_mode: bool) {
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+    fn set_running(
+        &self,
+        device_name: String,
+        capture_format: String,
+        event_mode: bool,
+        link: String,
+    ) {
+        let mut status = self.status.lock().expect("sender status mutex poisoned");
         status.state = SenderState::Running;
+        status.link = link;
         status.device_name = device_name;
         status.capture_format = capture_format;
         status.event_mode = event_mode;
         status.error = None;
     }
 
+    fn record_sent(&self, bytes: usize) {
+        self.packets.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn record_send_error(&self) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_frames(&self, frames: u64) {
+        self.frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
     fn set_failed(&self, error: String) {
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = self.status.lock().expect("sender status mutex poisoned");
         status.state = SenderState::Failed;
         status.error = Some(error);
     }
 
     fn set_stopped(&self) {
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = self.status.lock().expect("sender status mutex poisoned");
         if status.state != SenderState::Failed {
             status.state = SenderState::Stopped;
         }
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> SenderSnapshot {
-        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let status = self.status.lock().expect("sender status mutex poisoned");
         SenderSnapshot {
             state: status.state,
+            link: status.link.clone(),
             device_name: status.device_name.clone(),
             capture_format: status.capture_format.clone(),
             event_mode: status.event_mode,
@@ -171,6 +223,7 @@ impl SenderHandle {
         Self { shared, join }
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> SenderSnapshot {
         self.shared.snapshot()
     }
@@ -201,40 +254,167 @@ fn random_stream_id() -> u32 {
 }
 
 fn run_sender(request: CaptureRequest, shared: &SenderShared) -> Result<(), String> {
-    let socket =
-        UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| format!("创建 UDP 套接字失败: {e}"))?;
-    // 非阻塞发送。网络拥塞时丢弃当前包，避免采集线程堆积延迟。
-    socket
-        .set_nonblocking(true)
-        .map_err(|e| format!("设置 UDP 非阻塞失败: {e}"))?;
-
+    let mut output = PacketOutput::open(&request.output)?;
     let com = ComGuard::new()?;
-    let format = unsafe { capture_loop(&socket, request, shared) };
+    let link = request.output.label();
+    // SAFETY: ComGuard 已在本线程初始化 COM，局部变量在调用期间保持存活。
+    let result = unsafe { capture_loop(&mut output, request.config, shared, link) };
+    drop(output);
     drop(com);
-    format
+    result
 }
 
-unsafe fn capture_loop(
-    socket: &UdpSocket,
-    request: CaptureRequest,
+/// 发送通道。Wi-Fi 使用非阻塞 UDP，USB 使用 adb 转发后的阻塞 TCP。
+enum PacketOutput {
+    Udp {
+        socket: UdpSocket,
+        target: SocketAddr,
+    },
+    Tcp {
+        stream: TcpStream,
+        _forward: AdbForward,
+    },
+}
+
+impl PacketOutput {
+    fn open(target: &OutputTarget) -> Result<Self, String> {
+        match target {
+            OutputTarget::Wifi { target } => {
+                let socket = UdpSocket::bind(("0.0.0.0", 0))
+                    .map_err(|e| format!("创建 UDP 套接字失败: {e}"))?;
+                // 非阻塞发送。网络拥塞时丢弃当前包，避免采集线程堆积延迟。
+                socket
+                    .set_nonblocking(true)
+                    .map_err(|e| format!("设置 UDP 非阻塞失败: {e}"))?;
+                Ok(Self::Udp {
+                    socket,
+                    target: *target,
+                })
+            }
+            OutputTarget::Usb { adb_path, serial } => {
+                let forward = AdbForward::create(adb_path, serial)?;
+                let stream = forward.connect()?;
+                Ok(Self::Tcp {
+                    stream,
+                    _forward: forward,
+                })
+            }
+        }
+    }
+
+    fn send(&mut self, packet: &[u8], shared: &SenderShared) -> Result<(), String> {
+        match self {
+            Self::Udp { socket, target } => {
+                match socket.send_to(packet, *target) {
+                    Ok(sent) => shared.record_sent(sent),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => shared.record_send_error(),
+                }
+                Ok(())
+            }
+            Self::Tcp { stream, .. } => {
+                stream
+                    .write_all(packet)
+                    .map_err(|e| format!("USB 连接写入失败: {e}"))?;
+                shared.record_sent(packet.len());
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 把任意长度的管线输出切成固定 5 ms 包。剩余不足一包的样本留在 carry。
+struct Packetizer {
+    carry: Vec<i16>,
+}
+
+impl Packetizer {
+    fn new() -> Self {
+        Self {
+            carry: Vec::with_capacity(SAMPLES_PER_PACKET),
+        }
+    }
+
+    fn push<F>(&mut self, samples: &[i16], mut send: F) -> Result<(), String>
+    where
+        F: FnMut(&[i16]) -> Result<(), String>,
+    {
+        let mut offset = 0usize;
+        if !self.carry.is_empty() {
+            let take = (SAMPLES_PER_PACKET - self.carry.len()).min(samples.len());
+            self.carry.extend_from_slice(&samples[..take]);
+            offset = take;
+            if self.carry.len() == SAMPLES_PER_PACKET {
+                send(&self.carry)?;
+                self.carry.clear();
+            }
+        }
+        while samples.len() - offset >= SAMPLES_PER_PACKET {
+            send(&samples[offset..offset + SAMPLES_PER_PACKET])?;
+            offset += SAMPLES_PER_PACKET;
+        }
+        if offset < samples.len() {
+            self.carry.extend_from_slice(&samples[offset..]);
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_audio_packet(
+    samples: &[i16],
+    output: &mut PacketOutput,
     shared: &SenderShared,
+    stream_id: u32,
+    sequence: &mut u32,
+    timestamp_frames: &mut u32,
+    packet_buf: &mut [u8],
 ) -> Result<(), String> {
+    let len = encode_audio_packet(packet_buf, stream_id, *sequence, *timestamp_frames, samples)
+        .map_err(|e| format!("音频包编码失败: {e}"))?;
+    output.send(&packet_buf[..len], shared)?;
+    *sequence = sequence.wrapping_add(1);
+    *timestamp_frames = timestamp_frames.wrapping_add(FRAMES_PER_PACKET as u32);
+    Ok(())
+}
+
+/// 采集默认播放设备的回环数据并发送。
+///
+/// # Safety
+/// 调用线程必须先完成 COM 初始化，且 `output` 与 `shared` 在调用期间保持有效。
+/// 采集默认播放设备的回环数据并发送。
+///
+/// # Safety
+/// 调用线程必须先完成 COM 初始化，且 `output` 与 `shared` 在调用期间保持有效。
+unsafe fn capture_loop(
+    output: &mut PacketOutput,
+    config: PipelineConfig,
+    shared: &SenderShared,
+    link: &str,
+) -> Result<(), String> {
+    // SAFETY: 当前线程已初始化 COM，MMDeviceEnumerator 是进程内系统 COM 类。
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|e| format!("打开音频设备枚举器失败: {e}"))?;
+    // SAFETY: enumerator 由本函数创建，eRender 与 eConsole 是有效枚举值。
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
         .map_err(|e| format!("没有可用的默认播放设备: {e}"))?;
+    // SAFETY: device 有效，当前线程已初始化 COM。
     let device_name =
         unsafe { endpoint_name(&device) }.unwrap_or_else(|| "默认播放设备".to_owned());
+    // SAFETY: device 有效，请求的 IAudioClient 接口由系统音频引擎实现。
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("激活回环采集失败: {e}"))?;
 
+    // SAFETY: client 有效，返回的格式指针交给 MixFormatGuard 释放。
     let mix_raw = unsafe { client.GetMixFormat() }.map_err(|e| format!("读取混音格式失败: {e}"))?;
     let _mix_guard = MixFormatGuard(mix_raw);
+    // SAFETY: mix_raw 是系统刚返回的有效指针，长度由 cbSize 字段描述。
     let format = unsafe { read_wave_format(mix_raw) }?;
 
     let mut default_period = 0i64;
     let mut min_period = 0i64;
+    // SAFETY: client 有效，输出指针指向当前栈上的可写变量。
     let _ = unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) };
     let period = if default_period > 0 {
         default_period
@@ -248,6 +428,7 @@ unsafe fn capture_loop(
     let event_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     let mut event: Option<EventGuard> = None;
     let mut event_mode = false;
+    // SAFETY: client 与 mix_raw 均有效，mix_raw 在调用期间保持存活。
     let event_init = unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -260,15 +441,18 @@ unsafe fn capture_loop(
     };
     match event_init {
         Ok(()) => {
+            // SAFETY: 创建匿名事件不需要额外前置条件，句柄由 EventGuard 关闭。
             let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
                 .map_err(|e| format!("创建音频事件失败: {e}"))?;
             let guard = EventGuard(handle);
+            // SAFETY: handle 是刚创建的有效事件句柄，client 尚未启动。
             unsafe { client.SetEventHandle(handle) }
                 .map_err(|e| format!("绑定音频事件失败: {e}"))?;
             event = Some(guard);
             event_mode = true;
         }
         Err(_) => {
+            // SAFETY: 事件模式初始化失败后可重新初始化，mix_raw 仍然有效。
             unsafe {
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -283,6 +467,7 @@ unsafe fn capture_loop(
         }
     }
 
+    // SAFETY: client 已完成初始化，IAudioCaptureClient 是其支持的接口。
     let capture: IAudioCaptureClient =
         unsafe { client.GetService() }.map_err(|e| format!("获取采集接口失败: {e}"))?;
     let _timer = if event_mode {
@@ -290,20 +475,21 @@ unsafe fn capture_loop(
     } else {
         Some(TimerGuard::new(1))
     };
+    // SAFETY: client 与采集接口均已完成初始化。
     unsafe { client.Start() }.map_err(|e| format!("启动音频采集失败: {e}"))?;
 
-    let mut pipeline = AudioPipeline::new(format.sample_rate, request.config);
+    let mut pipeline = AudioPipeline::new(format.sample_rate, config);
     let mut converter = PcmConverter::new(format.clone());
     let stream_id = random_stream_id();
     let mut sequence = 0u32;
     let mut timestamp_frames = 0u32;
 
-    shared.set_running(device_name, format.describe(), event_mode);
+    shared.set_running(device_name, format.describe(), event_mode, link.to_owned());
 
-    let mut raw = Vec::with_capacity(16_384);
+    // 缓冲区复用到采集线程生命周期，热路径不按包分配内存。
     let mut stereo = Vec::with_capacity(16_384);
     let mut processed = Vec::with_capacity(16_384);
-    let mut pending: Vec<i16> = Vec::with_capacity(SAMPLES_PER_PACKET * 4);
+    let mut packetizer = Packetizer::new();
     let mut packet_buf = vec![0u8; AUDIO_PACKET_LEN];
 
     let result = 'capture: loop {
@@ -311,12 +497,14 @@ unsafe fn capture_loop(
             break Ok(());
         }
         if let Some(guard) = &event {
+            // SAFETY: guard 持有有效事件句柄直到采集循环结束。
             let _ = unsafe { WaitForSingleObject(guard.0, 20) };
         } else {
-            thread::sleep(std::time::Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(2));
         }
 
         loop {
+            // SAFETY: capture 来自已启动的 IAudioClient。
             let packet_frames = match unsafe { capture.GetNextPacketSize() } {
                 Ok(n) => n,
                 Err(e) => {
@@ -330,90 +518,55 @@ unsafe fn capture_loop(
             let mut data: *mut u8 = ptr::null_mut();
             let mut frames = 0u32;
             let mut flags = 0u32;
+            // SAFETY: capture 有效，输出参数都是当前栈上的有效指针。
             if let Err(e) =
                 unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
             {
                 break 'capture Err(format!("获取采集数据失败: {e}"));
             }
             let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+            let mut send_error = None;
             if frames > 0 {
                 let bytes = frames as usize * usize::from(format.block_align);
-                if !silent && !data.is_null() && bytes <= 4 * 1024 * 1024 {
-                    raw.clear();
-                    raw.extend_from_slice(unsafe { std::slice::from_raw_parts(data, bytes) });
-                    converter.convert(&raw, frames as usize, false, &mut stereo);
-                    pipeline.process(&stereo, &mut processed);
-                    pending.extend_from_slice(&processed);
+                let valid = !silent && !data.is_null() && bytes <= MAX_CAPTURE_BYTES;
+                let raw: &[u8] = if valid {
+                    // SAFETY: GetBuffer 保证 data 指向 frames 个完整帧，bytes 非零且不超过上限。
+                    unsafe { std::slice::from_raw_parts(data, bytes) }
                 } else {
-                    append_silence(frames as usize, &mut pending);
+                    &[]
+                };
+                converter.convert(raw, frames as usize, !valid, &mut stereo);
+                pipeline.process(&stereo, &mut processed);
+                let send_result = packetizer.push(&processed, |samples| {
+                    send_audio_packet(
+                        samples,
+                        output,
+                        shared,
+                        stream_id,
+                        &mut sequence,
+                        &mut timestamp_frames,
+                        &mut packet_buf,
+                    )
+                });
+                shared.add_frames(u64::from(frames));
+                if let Err(e) = send_result {
+                    send_error = Some(e);
                 }
             }
+            // SAFETY: 释放的帧数正是 GetBuffer 返回的数量。
             if let Err(e) = unsafe { capture.ReleaseBuffer(frames) } {
                 break 'capture Err(format!("释放采集缓冲失败: {e}"));
             }
-            drain_packets(
-                &mut pending,
-                socket,
-                request.target,
-                stream_id,
-                &mut sequence,
-                &mut timestamp_frames,
-                shared,
-                &mut packet_buf,
-            );
-            shared
-                .frames
-                .fetch_add(u64::from(frames), Ordering::Relaxed);
+            if let Some(e) = send_error {
+                break 'capture Err(e);
+            }
         }
     };
 
+    // SAFETY: client 处于已启动状态。
     let _ = unsafe { client.Stop() };
     pipeline.flush();
     result
-}
-
-fn append_silence(frames: usize, pending: &mut Vec<i16>) {
-    let mut remaining = frames;
-    while remaining > 0 {
-        let batch = remaining.min(SILENT_FRAME_BATCH);
-        pending.resize(pending.len() + batch * CHANNELS, 0);
-        remaining -= batch;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drain_packets(
-    pending: &mut Vec<i16>,
-    socket: &UdpSocket,
-    target: SocketAddr,
-    stream_id: u32,
-    sequence: &mut u32,
-    timestamp_frames: &mut u32,
-    shared: &SenderShared,
-    packet_buf: &mut [u8],
-) {
-    while pending.len() >= SAMPLES_PER_PACKET {
-        let frames = &pending[..SAMPLES_PER_PACKET];
-        let Ok(len) =
-            encode_audio_packet(packet_buf, stream_id, *sequence, *timestamp_frames, frames)
-        else {
-            pending.drain(..SAMPLES_PER_PACKET);
-            continue;
-        };
-        match socket.send_to(&packet_buf[..len], target) {
-            Ok(sent) => {
-                shared.packets.fetch_add(1, Ordering::Relaxed);
-                shared.bytes.fetch_add(sent as u64, Ordering::Relaxed);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => {
-                shared.send_errors.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        pending.drain(..SAMPLES_PER_PACKET);
-        *sequence = sequence.wrapping_add(1);
-        *timestamp_frames = timestamp_frames.wrapping_add(FRAMES_PER_PACKET as u32);
-    }
 }
 
 struct ComGuard {
@@ -422,6 +575,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn new() -> Result<Self, String> {
+        // SAFETY: 不传保留参数，仅根据返回码决定是否需要配对 CoUninitialize。
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
             Ok(Self {
@@ -440,6 +594,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninitialize {
+            // SAFETY: 仅当本线程的 CoInitializeEx 成功时调用一次。
             unsafe { CoUninitialize() };
         }
     }
@@ -449,6 +604,7 @@ struct MixFormatGuard(*mut WAVEFORMATEX);
 
 impl Drop for MixFormatGuard {
     fn drop(&mut self) {
+        // SAFETY: MixFormatGuard 独占 GetMixFormat 返回的内存，只释放一次。
         unsafe { CoTaskMemFree(Some(self.0 as *const core::ffi::c_void)) };
     }
 }
@@ -457,6 +613,7 @@ struct EventGuard(HANDLE);
 
 impl Drop for EventGuard {
     fn drop(&mut self) {
+        // SAFETY: EventGuard 独占 CreateEventW 返回的句柄，只关闭一次。
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
@@ -465,6 +622,7 @@ struct TimerGuard;
 
 impl TimerGuard {
     fn new(ms: u32) -> Self {
+        // SAFETY: winmm 计时器接口无指针参数，Cleanup 中配对调用 timeEndPeriod。
         unsafe {
             let _ = timeBeginPeriod(ms);
         }
@@ -474,19 +632,36 @@ impl TimerGuard {
 
 impl Drop for TimerGuard {
     fn drop(&mut self) {
+        // SAFETY: 与 TimerGuard::new 中的 timeBeginPeriod 配对。
         unsafe {
             let _ = timeEndPeriod(1);
         }
     }
 }
 
+/// 读取端点友好名称。
+///
+/// # Safety
+/// 调用线程必须已初始化 COM，且 `device` 必须是当前线程创建的有效端点。
+/// 读取端点友好名称。
+///
+/// # Safety
+/// 调用线程必须已初始化 COM，且 `device` 必须是当前线程创建的有效端点。
 unsafe fn endpoint_name(device: &IMMDevice) -> Option<String> {
+    // SAFETY: device 有效，STGM_READ 以只读方式打开属性存储。
     let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    // SAFETY: PKEY_Device_FriendlyName 是有效的系统属性键，store 有效。
     let mut value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+    // SAFETY: value 是系统填充的 PROPVARIANT，返回的 PWSTR 由 CoTaskMemAlloc 分配。
     let result = unsafe {
-        let text = PropVariantToStringAlloc(&value)
-            .ok()
-            .and_then(|pw: PWSTR| pw.to_string().ok());
+        let text = match PropVariantToStringAlloc(&value) {
+            Ok(pw) => {
+                let text = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+                text
+            }
+            Err(_) => None,
+        };
         let _ = PropVariantClear(&mut value);
         text
     };
@@ -527,7 +702,16 @@ impl WasapiFormat {
     }
 }
 
+/// 解析 WASAPI 混音格式。
+///
+/// # Safety
+/// `ptr` 必须指向有效的 WAVEFORMATEX，扩展格式时结构长度必须满足 cbSize。
+/// 解析 WASAPI 混音格式。
+///
+/// # Safety
+/// `ptr` 必须指向有效的 WAVEFORMATEX，扩展格式时结构长度必须满足 cbSize。
 unsafe fn read_wave_format(ptr: *const WAVEFORMATEX) -> Result<WasapiFormat, String> {
+    // SAFETY: 调用方保证 ptr 指向有效的 WAVEFORMATEX，结构按 1 字节对齐读取。
     let base = unsafe { ptr::read_unaligned(ptr) };
     let WAVEFORMATEX {
         wFormatTag,
@@ -541,6 +725,7 @@ unsafe fn read_wave_format(ptr: *const WAVEFORMATEX) -> Result<WasapiFormat, Str
     let mut tag = wFormatTag;
     let mut channel_mask = 0u32;
     if tag == WAVE_FORMAT_EXTENSIBLE as u16 && cbSize >= 22 {
+        // SAFETY: cbSize 至少为 22，ptr 指向完整的 WAVEFORMATEXTENSIBLE。
         let ext = unsafe { ptr::read_unaligned(ptr as *const WAVEFORMATEXTENSIBLE) };
         let sub = ext.SubFormat;
         if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
@@ -604,6 +789,17 @@ impl PcmConverter {
             return;
         }
         let channels = self.format.channels;
+        // 常见混音格式是双声道 32 位浮点，直接按 8 字节帧批量转换。
+        if self.format.kind == SampleKind::Float32 && channels == 2 && bytes_per_frame == 8 {
+            let frames_bytes = &data[..frames * 8];
+            for chunk in frames_bytes.as_chunks::<8>().0 {
+                let left = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let right = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                out.push(to_i16(if left.is_finite() { left } else { 0.0 }));
+                out.push(to_i16(if right.is_finite() { right } else { 0.0 }));
+            }
+            return;
+        }
         let mut scratch = [0.0f32; MAX_CAPTURE_CHANNELS];
         for frame in 0..frames {
             let base = frame * bytes_per_frame;
@@ -791,5 +987,35 @@ mod tests {
     fn unknown_layout_falls_back_to_front_pair() {
         let channels = [0.25, -0.25, 0.5, 0.5];
         assert_eq!(downmix(&channels, 0), (0.25, -0.25));
+    }
+
+    #[test]
+    fn packetizer_emits_full_packets_and_keeps_remainder() {
+        let mut packetizer = Packetizer::new();
+        let mut sent: Vec<Vec<i16>> = Vec::new();
+        let packet = SAMPLES_PER_PACKET;
+        let first: Vec<i16> = (0..100).map(|i| i as i16).collect();
+        let second: Vec<i16> = (100..packet + 140).map(|i| i as i16).collect();
+        let third: Vec<i16> = (packet + 140..packet * 2 + 190).map(|i| i as i16).collect();
+        for chunk in [&first, &second, &third] {
+            packetizer
+                .push(chunk, |samples| {
+                    sent.push(samples.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], (0..packet).map(|i| i as i16).collect::<Vec<i16>>());
+        assert_eq!(
+            sent[1],
+            (packet..packet * 2).map(|i| i as i16).collect::<Vec<i16>>()
+        );
+        assert_eq!(
+            packetizer.carry,
+            (packet * 2..packet * 2 + 190)
+                .map(|i| i as i16)
+                .collect::<Vec<i16>>()
+        );
     }
 }

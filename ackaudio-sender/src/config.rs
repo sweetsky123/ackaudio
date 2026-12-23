@@ -18,10 +18,20 @@ pub struct AppConfig {
     pub crossfeed: bool,
     #[serde(default = "default_true")]
     pub limiter: bool,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub usb_serial: String,
+    #[serde(default)]
+    pub adb_path: String,
 }
 
 fn default_port() -> u16 {
     AUDIO_PORT
+}
+
+fn default_transport() -> String {
+    "wifi".to_owned()
 }
 
 fn default_preset() -> String {
@@ -40,6 +50,9 @@ impl Default for AppConfig {
             preset: default_preset(),
             crossfeed: false,
             limiter: true,
+            transport: default_transport(),
+            usb_serial: String::new(),
+            adb_path: String::new(),
         }
     }
 }
@@ -87,6 +100,9 @@ mod tests {
         assert_eq!(config.target_port, AUDIO_PORT);
         assert_eq!(config.preset, "flat");
         assert!(config.limiter);
+        assert_eq!(config.transport, "wifi");
+        assert!(config.usb_serial.is_empty());
+        assert!(config.adb_path.is_empty());
     }
 
     #[test]
@@ -99,6 +115,9 @@ mod tests {
             preset: "vocal".to_owned(),
             crossfeed: true,
             limiter: false,
+            transport: "usb".to_owned(),
+            usb_serial: "R58M123ABC".to_owned(),
+            adb_path: r"C:\Android\platform-tools\adb.exe".to_owned(),
         };
         save_to(&path, &config).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -107,6 +126,9 @@ mod tests {
         assert_eq!(loaded.preset, config.preset);
         assert!(loaded.crossfeed);
         assert!(!loaded.limiter);
+        assert_eq!(loaded.transport, "usb");
+        assert_eq!(loaded.usb_serial, config.usb_serial);
+        assert_eq!(loaded.adb_path, config.adb_path);
         let _ = fs::remove_dir_all(dir);
     }
 }
