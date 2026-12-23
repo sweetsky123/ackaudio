@@ -1,20 +1,22 @@
-//! Android 接收服务：UDP 收包、发现应答与抖动缓冲共享状态。
+//! Android 接收服务：UDP 与 USB TCP 收包、发现应答与共享抖动缓冲。
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ackaudio_proto::{
-    CHANNELS, DISCOVERY_PACKET_MAX_LEN, DiscoveryPacket, FRAMES_PER_PACKET, SAMPLES_PER_PACKET,
-    encode_discovery_response, parse_audio_packet, parse_discovery_packet, sanitize_name,
+    AUDIO_HEADER_LEN, AUDIO_PACKET_LEN, CHANNELS, DISCOVERY_PACKET_MAX_LEN, DiscoveryPacket,
+    FRAMES_PER_PACKET, MAX_AUDIO_PAYLOAD_BYTES, SAMPLES_PER_PACKET, encode_discovery_response,
+    parse_audio_packet, parse_discovery_packet, sanitize_name,
 };
-use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 use tokio::time::MissedTickBehavior;
 
 use crate::jitter::{JitterBuffer, STATS_LEN};
 
-const MAX_READ_FRAMES: usize = 1920;
+pub(crate) const MAX_READ_FRAMES: usize = 1920;
 
 pub struct Shared {
     buffer: Mutex<JitterBuffer>,
@@ -40,7 +42,7 @@ impl Shared {
         if !self.running.load(Ordering::Acquire) {
             return;
         }
-        let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
         buffer.push_packet(
             header.stream_id,
             header.sequence,
@@ -53,7 +55,7 @@ impl Shared {
     }
 
     pub fn read(&self, out: &mut [i16]) -> usize {
-        let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
         loop {
             if !self.running.load(Ordering::Acquire) {
                 return 0;
@@ -64,30 +66,30 @@ impl Shared {
             let (guard, _) = self
                 .cv
                 .wait_timeout(buffer, Duration::from_millis(50))
-                .unwrap_or_else(|e| e.into_inner());
+                .expect("jitter buffer mutex poisoned while waiting");
             buffer = guard;
         }
     }
 
     pub fn set_target_ms(&self, ms: u32) {
         {
-            let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
             buffer.set_target_ms(ms);
         }
         self.cv.notify_all();
     }
 
+    #[must_use]
     pub fn stats(&self) -> [i64; STATS_LEN] {
-        let buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
         buffer.stats(Instant::now())
     }
 }
 
-pub const MAX_READ_FRAMES_PUBLIC: usize = MAX_READ_FRAMES;
-
 pub fn run(
     shared: Arc<Shared>,
     data_std: UdpSocket,
+    tcp_std: TcpListener,
     disc_std: Option<UdpSocket>,
     device_name: String,
     data_port: u16,
@@ -111,7 +113,20 @@ pub fn run(
             Ok(socket) => socket,
             Err(_) => return,
         };
+        let tcp_listener = match TokioTcpListener::from_std(tcp_std) {
+            Ok(listener) => listener,
+            Err(_) => return,
+        };
         let discovery = disc_std.and_then(|socket| TokioUdpSocket::from_std(socket).ok());
+
+        let tcp_shared = Arc::clone(&loop_shared);
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((stream, _peer)) = tcp_listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                handle_tcp_stream(stream, &tcp_shared).await;
+            }
+        });
+
         let mut data_buf = [0u8; 2048];
         let mut disc_buf = [0u8; 512];
         let mut pcm = [0i16; SAMPLES_PER_PACKET];
@@ -153,6 +168,43 @@ pub fn run(
         }
     });
     shared.stop();
+}
+
+async fn handle_tcp_stream(mut stream: TcpStream, shared: &Shared) {
+    let mut packet = [0u8; AUDIO_PACKET_LEN];
+    let mut pcm = [0i16; SAMPLES_PER_PACKET];
+    loop {
+        if stream
+            .read_exact(&mut packet[..AUDIO_HEADER_LEN])
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let payload_len = usize::from(u16::from_le_bytes([packet[22], packet[23]]));
+        if payload_len > MAX_AUDIO_PAYLOAD_BYTES {
+            break;
+        }
+        let total = AUDIO_HEADER_LEN + payload_len;
+        if stream
+            .read_exact(&mut packet[AUDIO_HEADER_LEN..total])
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let Ok(parsed) = parse_audio_packet(&packet[..total]) else {
+            continue;
+        };
+        let frames = usize::from(parsed.header.frames);
+        let samples = frames * CHANNELS;
+        if frames <= FRAMES_PER_PACKET
+            && samples <= pcm.len()
+            && parsed.decode_pcm(&mut pcm[..samples]).is_ok()
+        {
+            shared.push(parsed.header, &pcm[..samples]);
+        }
+    }
 }
 
 async fn recv_discovery(

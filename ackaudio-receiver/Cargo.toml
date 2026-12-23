@@ -13,4 +13,4 @@ crate-type = ["cdylib"]
 [dependencies]
 ackaudio-proto.workspace = true
 jni = "0.22.5"
-tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt", "time"] }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt", "time"] }

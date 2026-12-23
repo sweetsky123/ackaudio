@@ -1,6 +1,7 @@
 //! 接收端抖动缓冲、丢包隐藏与时间线恢复。
+//!
+//! 数据路径使用固定容量的环形缓冲区，收包和播放期间不做堆分配。
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ackaudio_proto::SAMPLE_RATE;
@@ -12,10 +13,87 @@ const ACTIVE_TIMEOUT: Duration = Duration::from_secs(1);
 const MIN_BUFFER_MS: u32 = 15;
 const MAX_BUFFER_MS: u32 = 200;
 
+/// 200 ms 目标缓冲最多保存 3 倍帧数，再加一个数据包和隐藏余量。
+/// 32768 帧可以覆盖全部合法状态，避免热路径扩容。
+const RING_FRAMES: usize = 32_768;
+const RING_SAMPLES: usize = RING_FRAMES * 2;
+const RING_MASK: usize = RING_SAMPLES - 1;
+
 pub const STATS_LEN: usize = 8;
 
+struct SampleRing {
+    data: Vec<i16>,
+    head: usize,
+    len: usize,
+}
+
+impl SampleRing {
+    fn new() -> Self {
+        debug_assert!(RING_SAMPLES.is_power_of_two());
+        Self {
+            data: vec![0; RING_SAMPLES],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// 追加样本并返回为了腾出空间而丢弃的最旧样本数。
+    fn push_slice(&mut self, samples: &[i16]) -> usize {
+        if samples.len() > RING_SAMPLES {
+            let keep = &samples[samples.len() - RING_SAMPLES..];
+            return samples.len() - RING_SAMPLES + self.push_slice(keep);
+        }
+        let overflow = (self.len + samples.len()).saturating_sub(RING_SAMPLES);
+        if overflow > 0 {
+            self.skip(overflow);
+        }
+        let tail = (self.head + self.len) & RING_MASK;
+        let first = (RING_SAMPLES - tail).min(samples.len());
+        self.data[tail..tail + first].copy_from_slice(&samples[..first]);
+        let rest = samples.len() - first;
+        if rest > 0 {
+            self.data[..rest].copy_from_slice(&samples[first..]);
+        }
+        self.len += samples.len();
+        overflow
+    }
+
+    /// 丢弃最旧的样本。
+    fn skip(&mut self, count: usize) {
+        let count = count.min(self.len);
+        if count >= self.len {
+            self.clear();
+            return;
+        }
+        self.head = (self.head + count) & RING_MASK;
+        self.len -= count;
+    }
+
+    /// 按到达顺序取出 `out.len()` 个样本。调用方保证数量足够。
+    fn pop_into(&mut self, out: &mut [i16]) {
+        debug_assert!(out.len() <= self.len);
+        let first = (RING_SAMPLES - self.head).min(out.len());
+        out[..first].copy_from_slice(&self.data[self.head..self.head + first]);
+        let rest = out.len() - first;
+        if rest > 0 {
+            out[first..].copy_from_slice(&self.data[..rest]);
+        }
+        self.head = (self.head + out.len()) & RING_MASK;
+        self.len -= out.len();
+    }
+}
+
 pub struct JitterBuffer {
-    samples: VecDeque<i16>,
+    samples: SampleRing,
     target_frames: usize,
     started: bool,
     stream_id: u32,
@@ -34,7 +112,7 @@ pub struct JitterBuffer {
 impl JitterBuffer {
     pub fn new(target_ms: u32) -> Self {
         Self {
-            samples: VecDeque::with_capacity(SAMPLE_RATE as usize),
+            samples: SampleRing::new(),
             target_frames: ms_to_frames(target_ms),
             started: false,
             stream_id: 0,
@@ -55,6 +133,7 @@ impl JitterBuffer {
         self.target_frames = ms_to_frames(ms);
     }
 
+    #[must_use]
     pub fn buffered_frames(&self) -> usize {
         self.samples.len() / 2
     }
@@ -141,10 +220,9 @@ impl JitterBuffer {
                 return None;
             }
         }
-        if self.buffered_frames() >= frames {
-            for sample in out.iter_mut().take(frames * 2) {
-                *sample = self.samples.pop_front().unwrap_or(0);
-            }
+        let required = frames * 2;
+        if self.samples.len() >= required {
+            self.samples.pop_into(&mut out[..required]);
             return Some(frames);
         }
         self.started = false;
@@ -154,6 +232,7 @@ impl JitterBuffer {
         Some(frames)
     }
 
+    #[must_use]
     pub fn stats(&self, now: Instant) -> [i64; STATS_LEN] {
         let active = self
             .last_packet_at
@@ -194,7 +273,8 @@ impl JitterBuffer {
         let frames = pcm.len() / 2;
         self.synced = true;
         self.conceal_gain = 1.0;
-        self.samples.extend(pcm.iter().copied());
+        let dropped_samples = self.samples.push_slice(pcm);
+        self.dropped += (dropped_samples / 2) as u64;
         if frames > 0 {
             self.last_frame = [pcm[pcm.len() - 2], pcm[pcm.len() - 1]];
         }
@@ -211,10 +291,10 @@ impl JitterBuffer {
         for i in 0..frames {
             let fade = 1.0 - (i as f32 + 1.0) / frames as f32;
             let factor = (gain * fade).clamp(0.0, 1.0);
-            self.samples
-                .push_back((self.last_frame[0] as f32 * factor).round() as i16);
-            self.samples
-                .push_back((self.last_frame[1] as f32 * factor).round() as i16);
+            let left = (self.last_frame[0] as f32 * factor).round() as i16;
+            let right = (self.last_frame[1] as f32 * factor).round() as i16;
+            let dropped_samples = self.samples.push_slice(&[left, right]);
+            self.dropped += (dropped_samples / 2) as u64;
         }
         self.conceal_gain *= 0.5;
         self.trim_overflow();
@@ -222,10 +302,11 @@ impl JitterBuffer {
 
     fn trim_overflow(&mut self) {
         let max_frames = (self.target_frames * 3).max(self.target_frames + 480);
-        while self.buffered_frames() > max_frames {
-            self.samples.pop_front();
-            self.samples.pop_front();
-            self.dropped += 1;
+        let buffered = self.buffered_frames();
+        if buffered > max_frames {
+            let excess_frames = buffered - max_frames;
+            self.samples.skip(excess_frames * 2);
+            self.dropped += excess_frames as u64;
         }
     }
 }
@@ -252,6 +333,32 @@ mod tests {
 
     fn push(buf: &mut JitterBuffer, seq: u32, ts: u32) {
         buf.push_packet(7, seq, ts, &packet(1000), Instant::now());
+    }
+
+    #[test]
+    fn ring_wraps_without_reordering() {
+        let mut ring = SampleRing::new();
+        let mut out = vec![0i16; 4800];
+        for round in 0..40i32 {
+            let base = (round * 4800) as i16;
+            let source: Vec<i16> = (0..4800).map(|i| base.wrapping_add(i as i16)).collect();
+            assert_eq!(ring.push_slice(&source), 0);
+            ring.pop_into(&mut out);
+            assert_eq!(out, source, "第 {round} 轮环形回绕后顺序错误");
+        }
+    }
+
+    #[test]
+    fn ring_reports_oldest_samples_on_overflow() {
+        let mut ring = SampleRing::new();
+        let full = vec![7i16; RING_SAMPLES];
+        assert_eq!(ring.push_slice(&full), 0);
+        let extra = [9i16; 4];
+        assert_eq!(ring.push_slice(&extra), 4);
+        assert_eq!(ring.len(), RING_SAMPLES);
+        let mut out = vec![0i16; 2];
+        ring.pop_into(&mut out);
+        assert_eq!(out, [7, 7]);
     }
 
     #[test]

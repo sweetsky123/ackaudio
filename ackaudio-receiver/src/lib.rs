@@ -1,12 +1,12 @@
 //! AckAudio Android 接收核心，通过 JNI 暴露给 Kotlin。
 //!
-//! Kotlin 侧负责 AudioTrack 播放和前台服务。这里负责 UDP 收包、
+//! Kotlin 侧负责 AudioTrack 播放和前台服务。这里负责 UDP 与 TCP 收包、
 //! 局域网发现应答、抖动缓冲与时间线修复。
 
 mod jitter;
 mod server;
 
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -18,7 +18,7 @@ use jni::objects::{JClass, JLongArray, JShortArray, JString};
 use jni::sys::jint;
 
 use crate::jitter::STATS_LEN;
-use crate::server::{MAX_READ_FRAMES_PUBLIC, Shared};
+use crate::server::{MAX_READ_FRAMES, Shared};
 
 struct Engine {
     shared: Arc<Shared>,
@@ -31,13 +31,16 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 fn current_shared() -> Option<Arc<Shared>> {
     ENGINE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .expect("receiver engine mutex poisoned")
         .as_ref()
         .map(|engine| Arc::clone(&engine.shared))
 }
 
 fn engine_stop() {
-    let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let engine = ENGINE
+        .lock()
+        .expect("receiver engine mutex poisoned")
+        .take();
     if let Some(mut engine) = engine {
         engine.stop.store(true, Ordering::Release);
         engine.shared.stop();
@@ -51,6 +54,8 @@ fn engine_start(port: u16, device_name: String, buffer_ms: u32) -> Result<(), i3
     engine_stop();
     let data = UdpSocket::bind(("0.0.0.0", port)).map_err(|_| -1)?;
     data.set_nonblocking(true).map_err(|_| -2)?;
+    let tcp = TcpListener::bind(("0.0.0.0", port)).map_err(|_| -1)?;
+    tcp.set_nonblocking(true).map_err(|_| -2)?;
     let discovery = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
         .ok()
         .and_then(|socket| socket.set_nonblocking(true).ok().map(|_| socket));
@@ -65,6 +70,7 @@ fn engine_start(port: u16, device_name: String, buffer_ms: u32) -> Result<(), i3
             server::run(
                 thread_shared,
                 data,
+                tcp,
                 discovery,
                 device_name,
                 port,
@@ -73,7 +79,7 @@ fn engine_start(port: u16, device_name: String, buffer_ms: u32) -> Result<(), i3
         })
         .map_err(|_| -3)?;
 
-    let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = ENGINE.lock().expect("receiver engine mutex poisoned");
     *guard = Some(Engine {
         shared,
         stop,
@@ -131,7 +137,7 @@ pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeRead<'cal
     let Some(shared) = current_shared() else {
         return 0;
     };
-    let frames = frames.clamp(0, MAX_READ_FRAMES_PUBLIC as jint) as usize;
+    let frames = frames.clamp(0, MAX_READ_FRAMES as jint) as usize;
     if frames == 0 {
         return 0;
     }
@@ -141,7 +147,7 @@ pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeRead<'cal
             if out.len(env)? < required {
                 return Ok(-1);
             }
-            let mut pcm = [0i16; MAX_READ_FRAMES_PUBLIC * CHANNELS];
+            let mut pcm = [0i16; MAX_READ_FRAMES * CHANNELS];
             let got = shared.read(&mut pcm[..required]);
             if got > 0 {
                 out.set_region(env, 0, &pcm[..got * CHANNELS])?;
@@ -186,13 +192,22 @@ pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeSetBuffer
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
     use ackaudio_proto::{
         AUDIO_PACKET_LEN, FRAMES_PER_PACKET, SAMPLES_PER_PACKET, encode_audio_packet,
     };
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().expect("test lock poisoned")
+    }
+
     #[test]
     fn engine_receives_udp_packets_and_feeds_reader() {
+        let _guard = test_lock();
         let port = 47_990;
         engine_start(port, "测试设备".to_owned(), 15).expect("启动接收核心");
         let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
@@ -209,6 +224,32 @@ mod tests {
         let frames = shared.read(&mut out);
         assert_eq!(frames, 480);
         assert!(out.iter().all(|sample| *sample == 100));
+        engine_stop();
+        assert!(current_shared().is_none());
+    }
+
+    #[test]
+    fn engine_receives_tcp_packets_and_feeds_reader() {
+        let _guard = test_lock();
+        let port = 47_991;
+        engine_start(port, "测试设备".to_owned(), 15).expect("启动接收核心");
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("连接 TCP");
+        stream.set_nodelay(true).unwrap();
+        let mut packet = vec![0u8; AUDIO_PACKET_LEN];
+        let pcm = vec![200i16; SAMPLES_PER_PACKET];
+        for seq in 0..3u32 {
+            let len =
+                encode_audio_packet(&mut packet, 99, seq, seq * FRAMES_PER_PACKET as u32, &pcm)
+                    .unwrap();
+            stream.write_all(&packet[..len]).unwrap();
+        }
+        stream.flush().unwrap();
+        let shared = current_shared().expect("接收核心已启动");
+        let mut out = vec![0i16; 480 * CHANNELS];
+        let frames = shared.read(&mut out);
+        assert_eq!(frames, 480);
+        assert!(out.iter().all(|sample| *sample == 200));
+        drop(stream);
         engine_stop();
         assert!(current_shared().is_none());
     }
