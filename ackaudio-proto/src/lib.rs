@@ -3,29 +3,48 @@
 //! 音频固定为 48 kHz 双声道 S16LE。每个 UDP 包携带 5 ms 音频，
 //! 无编码延迟。时间戳以采样帧计数，接收端用它识别采集暂停。
 
+/// 音频采样率，单位 Hz。
 pub const SAMPLE_RATE: u32 = 48_000;
+/// 交错立体声的声道数。
 pub const CHANNELS: usize = 2;
+/// 单个 S16 采样的字节数。
 pub const BYTES_PER_SAMPLE: usize = 2;
+/// 每个音频包承载的时长，单位毫秒。
 pub const PACKET_MS: u32 = 5;
+/// 每个音频包承载的采样帧数。
 pub const FRAMES_PER_PACKET: usize = (SAMPLE_RATE / 1000 * PACKET_MS) as usize;
+/// 每个音频包的采样数，包含两个声道。
 pub const SAMPLES_PER_PACKET: usize = FRAMES_PER_PACKET * CHANNELS;
+/// 每个音频包的负载字节数。
 pub const PAYLOAD_BYTES: usize = SAMPLES_PER_PACKET * BYTES_PER_SAMPLE;
+/// 一帧立体声 S16 的字节数。
 pub const SAMPLE_BYTES_PER_FRAME: usize = CHANNELS * BYTES_PER_SAMPLE;
 
+/// 音频数据默认端口，UDP 与 USB 转发的 TCP 共用该端口号。
 pub const AUDIO_PORT: u16 = 47_800;
+/// 无线设备发现端口。
 pub const DISCOVERY_PORT: u16 = 47_801;
 
+/// 当前协议版本。
 pub const PROTOCOL_VERSION: u8 = 1;
 
+/// 音频包魔数。
 pub const AUDIO_MAGIC: [u8; 4] = *b"ACKA";
+/// 发现包魔数。
 pub const DISCOVERY_MAGIC: [u8; 4] = *b"ACKD";
 
+/// 音频包头长度。
 pub const AUDIO_HEADER_LEN: usize = 28;
+/// 固定帧数音频包的总长度。
 pub const AUDIO_PACKET_LEN: usize = AUDIO_HEADER_LEN + PAYLOAD_BYTES;
+/// 协议允许的最大音频负载长度。
 pub const MAX_AUDIO_PAYLOAD_BYTES: usize = PAYLOAD_BYTES;
 
+/// 发现包头长度。
 pub const DISCOVERY_HEADER_LEN: usize = 12;
+/// 设备名字节上限，超出时按 UTF-8 边界截断。
 pub const MAX_DEVICE_NAME_BYTES: usize = 48;
+/// 发现包最大长度。
 pub const DISCOVERY_PACKET_MAX_LEN: usize = DISCOVERY_HEADER_LEN + MAX_DEVICE_NAME_BYTES;
 
 const KIND_AUDIO: u8 = 1;
@@ -64,6 +83,7 @@ impl std::fmt::Display for ProtocolError {
 
 impl std::error::Error for ProtocolError {}
 
+/// 解析后的音频包头。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioHeader {
     pub stream_id: u32,
@@ -72,6 +92,7 @@ pub struct AudioHeader {
     pub frames: u16,
 }
 
+/// 音频包视图，负载保持零拷贝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPacket<'a> {
     pub header: AudioHeader,
@@ -172,6 +193,7 @@ pub fn parse_audio_packet(data: &[u8]) -> Result<AudioPacket<'_>, ProtocolError>
     })
 }
 
+/// 发现请求或应答。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryPacket<'a> {
     Request,
@@ -246,6 +268,7 @@ pub fn parse_discovery_packet(data: &[u8]) -> Result<DiscoveryPacket<'_>, Protoc
 }
 
 /// 截断到字节上限，保留合法 UTF-8，并去掉控制字符。
+#[must_use]
 pub fn sanitize_name(name: &str) -> String {
     let filtered: String = name.chars().filter(|c| !c.is_control()).collect();
     if filtered.len() <= MAX_DEVICE_NAME_BYTES {

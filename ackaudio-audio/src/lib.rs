@@ -5,11 +5,13 @@
 
 use rockbox_dsp::{CROSSFEED_MEIER, CROSSFEED_OFF, Dsp, SOUND_CHAN_STEREO, compressor_settings};
 
+/// 管线固定输出采样率。
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 
 const EQ_CENTERS_HZ: [i32; 10] = [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000];
 const EQ_Q: f32 = 0.7;
 
+/// 发送端均衡预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EqPreset {
     #[default]
@@ -20,8 +22,10 @@ pub enum EqPreset {
 }
 
 impl EqPreset {
+    /// 全部预设，顺序与界面展示一致。
     pub const ALL: [Self; 4] = [Self::Flat, Self::Bass, Self::Vocal, Self::Soft];
 
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Flat => "直通",
@@ -31,6 +35,7 @@ impl EqPreset {
         }
     }
 
+    #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
             Self::Flat => "flat",
@@ -40,6 +45,7 @@ impl EqPreset {
         }
     }
 
+    #[must_use]
     pub fn from_key(key: &str) -> Self {
         match key {
             "bass" => Self::Bass,
@@ -65,6 +71,7 @@ impl EqPreset {
     }
 }
 
+/// 发送端音频处理配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineConfig {
     pub preset: EqPreset,
@@ -89,6 +96,7 @@ pub struct AudioPipeline {
 }
 
 impl AudioPipeline {
+    /// 按输入采样率和配置创建管线。
     pub fn new(input_rate: u32, config: PipelineConfig) -> Self {
         let mut dsp = Dsp::new(OUTPUT_SAMPLE_RATE);
         if input_rate != OUTPUT_SAMPLE_RATE {
@@ -133,6 +141,7 @@ impl AudioPipeline {
         }
     }
 
+    #[must_use]
     pub fn output_rate(&self) -> u32 {
         self.output_rate
     }
