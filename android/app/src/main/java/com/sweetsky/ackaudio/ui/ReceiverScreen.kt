@@ -185,7 +185,7 @@ private fun StatusCard(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "电脑端点搜索设备，或手动填写上面的 IP 和端口。",
+                text = "无线在电脑端搜索设备或填写地址，USB 连接时在电脑端选择 USB 数据线。",
                 fontSize = 13.sp,
                 lineHeight = 19.sp,
                 color = AppMuted,
@@ -201,7 +201,7 @@ private fun StatusCard(
             }
             Spacer(Modifier.height(12.dp))
             Text(
-                text = "目标缓冲 ${state.targetMs} ms，5 ms 音频包，48 kHz 双声道",
+                text = "目标缓冲 ${state.targetMs} ms，5 ms 音频包，无线与 USB 同时可用",
                 fontSize = 12.sp,
                 color = AppMuted,
             )
@@ -210,7 +210,7 @@ private fun StatusCard(
                 text = if (state.error != null) {
                     "接收没有运行，处理下面的问题后可重新启动。"
                 } else {
-                    "启动后手机在 ${state.port} 端口接收电脑音频。"
+                    "启动后手机在 ${state.port} 端口同时接收无线和 USB 音频。"
                 },
                 fontSize = 13.sp,
                 lineHeight = 19.sp,
@@ -404,7 +404,8 @@ private fun TipsCard() {
         )
         Spacer(Modifier.height(10.dp))
         Tip("电脑端先点开始传输，手机端再启动接收。")
-        Tip("手机连 5 GHz Wi-Fi，尽量靠近路由器。")
+        Tip("USB 传输：手机开启 USB 调试，用数据线连接电脑，在电脑端选择 USB 数据线。")
+        Tip("无线传输建议使用 5 GHz Wi-Fi，手机尽量靠近路由器。")
         Tip("插入有线耳机后，系统会自动切换输出。")
         Tip("卡顿或爆音时，把接收缓冲调大一点。")
     }
