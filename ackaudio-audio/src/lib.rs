@@ -3,15 +3,11 @@
 //! 输入任意常见采样率的 S16 立体声，输出固定 48 kHz S16 立体声。
 //! Rockbox 管线负责重采样、均衡、耳机串音与限幅。
 
-use rockbox_dsp::{
-    CROSSFEED_MEIER, CROSSFEED_OFF, Dsp, SOUND_CHAN_STEREO, compressor_settings,
-};
+use rockbox_dsp::{CROSSFEED_MEIER, CROSSFEED_OFF, Dsp, SOUND_CHAN_STEREO, compressor_settings};
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 
-const EQ_CENTERS_HZ: [i32; 10] = [
-    31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000,
-];
+const EQ_CENTERS_HZ: [i32; 10] = [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000];
 const EQ_Q: f32 = 0.7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,7 +188,10 @@ mod tests {
         assert_eq!(pipeline.output_rate(), OUTPUT_SAMPLE_RATE);
         let in_peak = peak(&input);
         let out_peak = peak(&out);
-        assert!((in_peak - out_peak).abs() < 500, "峰值变化过大: {in_peak} -> {out_peak}");
+        assert!(
+            (in_peak - out_peak).abs() < 500,
+            "峰值变化过大: {in_peak} -> {out_peak}"
+        );
     }
 
     #[test]
