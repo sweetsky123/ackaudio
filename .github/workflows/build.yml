@@ -31,6 +31,7 @@ jobs:
 
   windows-sender:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -46,9 +47,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install MinGW cross compiler
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.linker }}
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.linker }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -138,3 +140,6 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
