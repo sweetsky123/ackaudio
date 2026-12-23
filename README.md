@@ -88,7 +88,7 @@ Windows exe 只依赖系统 DLL，不附带其他文件。APK 每个包只包含
 | Rust | stable，edition 2024 |
 | Gradle | 9.9.4 |
 | Android Gradle Plugin | 9.5.3 |
-| Kotlin | 2.2.10 |
+| Kotlin | 2.5.0 |
 | JDK | 25 |
 | Compose BOM | 2026.12.00 |
 | compileSdk | 37.2 |
