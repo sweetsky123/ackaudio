@@ -410,19 +410,36 @@ impl eframe::App for SenderApp {
                             }
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
+                                let (start_fill, start_text) = if active {
+                                    (
+                                        Color32::from_rgb(31, 41, 55),
+                                        Color32::from_rgb(100, 116, 139),
+                                    )
+                                } else {
+                                    (
+                                        Color32::from_rgb(74, 222, 128),
+                                        Color32::from_rgb(6, 30, 18),
+                                    )
+                                };
                                 let start_button = egui::Button::new(
-                                    RichText::new("开始传输")
-                                        .strong()
-                                        .color(Color32::from_rgb(6, 30, 18)),
+                                    RichText::new("开始传输").strong().color(start_text),
                                 )
-                                .fill(Color32::from_rgb(74, 222, 128))
+                                .fill(start_fill)
                                 .min_size(egui::vec2(132.0, 38.0));
                                 if ui.add_enabled(!active, start_button).clicked() {
                                     start_clicked = true;
                                 }
+                                let (stop_fill, stop_text) = if active {
+                                    (Color32::from_rgb(127, 29, 29), TEXT)
+                                } else {
+                                    (
+                                        Color32::from_rgb(31, 41, 55),
+                                        Color32::from_rgb(100, 116, 139),
+                                    )
+                                };
                                 let stop_button =
-                                    egui::Button::new(RichText::new("停止传输").color(TEXT))
-                                        .fill(Color32::from_rgb(127, 29, 29))
+                                    egui::Button::new(RichText::new("停止传输").color(stop_text))
+                                        .fill(stop_fill)
                                         .min_size(egui::vec2(110.0, 38.0));
                                 if ui.add_enabled(active, stop_button).clicked() {
                                     stop_clicked = true;
