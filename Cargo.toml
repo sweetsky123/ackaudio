@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/ackaudio-proto",
-  "crates/ackaudio-audio",
-  "crates/ackaudio-sender",
-  "crates/ackaudio-receiver",
+  "ackaudio-proto",
+  "ackaudio-audio",
+  "ackaudio-sender",
+  "ackaudio-receiver",
 ]
 
 [workspace.package]
@@ -14,8 +14,8 @@ license = "GPL-2.0-or-later"
 authors = ["sweetsky123"]
 
 [workspace.dependencies]
-ackaudio-proto = { path = "crates/ackaudio-proto" }
-ackaudio-audio = { path = "crates/ackaudio-audio" }
+ackaudio-proto = { path = "ackaudio-proto" }
+ackaudio-audio = { path = "ackaudio-audio" }
 
 [profile.release]
 opt-level = 3
