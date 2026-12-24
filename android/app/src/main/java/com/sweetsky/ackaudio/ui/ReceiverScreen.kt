@@ -36,7 +36,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,7 +52,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.sweetsky.ackaudio.KeepAlive
 import com.sweetsky.ackaudio.ReceiverEngine
 import com.sweetsky.ackaudio.ReceiverUiState
 import java.util.Locale
@@ -57,12 +65,59 @@ import kotlin.math.roundToInt
 @Composable
 fun ReceiverScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val state by ReceiverEngine.state.collectAsStateWithLifecycle()
+    var batteryWhitelisted by remember {
+        mutableStateOf(KeepAlive.isIgnoringBatteryOptimizations(context))
+    }
+    var startAfterKeepAlive by remember { mutableStateOf(false) }
+    val batteryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        batteryWhitelisted = KeepAlive.isIgnoringBatteryOptimizations(context)
+        if (startAfterKeepAlive) {
+            startAfterKeepAlive = false
+            ReceiverEngine.requestStart(context)
+        }
+    }
+    val requestKeepAlive: (Boolean) -> Unit = { thenStart ->
+        startAfterKeepAlive = thenStart
+        val opened = try {
+            batteryLauncher.launch(KeepAlive.batteryRequestIntent(context))
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!opened) {
+            val fallback = try {
+                batteryLauncher.launch(KeepAlive.batterySettingsIntent())
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!fallback) {
+                startAfterKeepAlive = false
+                if (thenStart) {
+                    ReceiverEngine.requestStart(context)
+                } else {
+                    KeepAlive.openAutoStartSettings(context)
+                }
+            }
+        }
+    }
+    val startReceiver: () -> Unit = {
+        if (KeepAlive.isIgnoringBatteryOptimizations(context)) {
+            ReceiverEngine.requestStart(context)
+        } else {
+            // 开始接收前顺带弹出系统的一键忽略电池优化确认框。
+            requestKeepAlive(true)
+        }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) {
         // 即使通知权限被拒绝，前台服务仍可运行，因此继续启动。
-        ReceiverEngine.requestStart(context)
+        startReceiver()
     }
     val onStart: () -> Unit = {
         val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -73,7 +128,25 @@ fun ReceiverScreen() {
         if (needsPermission) {
             permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            ReceiverEngine.requestStart(context)
+            startReceiver()
+        }
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    batteryWhitelisted = KeepAlive.isIgnoringBatteryOptimizations(context)
+                    ReceiverEngine.setUiVisible(true)
+                }
+                Lifecycle.Event.ON_STOP -> ReceiverEngine.setUiVisible(false)
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        ReceiverEngine.setUiVisible(true)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            ReceiverEngine.setUiVisible(false)
         }
     }
 
@@ -95,6 +168,11 @@ fun ReceiverScreen() {
                 state = state,
                 onStart = onStart,
                 onStop = { ReceiverEngine.requestStop(context) },
+            )
+            KeepAliveCard(
+                batteryWhitelisted = batteryWhitelisted,
+                onEnableKeepAlive = { requestKeepAlive(false) },
+                onOpenAutoStart = { KeepAlive.openAutoStartSettings(context) },
             )
             BufferCard(state)
             VolumeCard(state)
@@ -294,6 +372,94 @@ private fun StatItem(label: String, value: String) {
             fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace,
             color = AppText,
+        )
+    }
+}
+
+@Composable
+private fun KeepAliveCard(
+    batteryWhitelisted: Boolean,
+    onEnableKeepAlive: () -> Unit,
+    onOpenAutoStart: () -> Unit,
+) {
+    SectionCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "后台保活",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = AppText,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (batteryWhitelisted) AppGreen else AppAmber),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (batteryWhitelisted) "已开启" else "未开启",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (batteryWhitelisted) AppGreen else AppAmber,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "加入电池优化白名单后，锁屏和切到后台时系统不容易清理接收服务。" +
+                "保活只在接收期间持有前台服务和必要唤醒锁，退到后台后停止统计轮询。",
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            color = AppMuted,
+        )
+        Spacer(Modifier.height(10.dp))
+        if (!batteryWhitelisted) {
+            Button(
+                onClick = onEnableKeepAlive,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AppGreen,
+                    contentColor = Color(0xFF052E16),
+                ),
+            ) {
+                Text(
+                    text = "一键保活",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+        OutlinedButton(
+            onClick = onOpenAutoStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, AppCardBorder),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = AppAccent),
+        ) {
+            Text(
+                text = "打开自启动设置",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "部分小米、华为、OPPO、vivo 设备还需在厂商设置中允许自启动和后台运行。",
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            color = AppMuted,
         )
     }
 }
