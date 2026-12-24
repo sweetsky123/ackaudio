@@ -16,9 +16,9 @@ use ackaudio_proto::{CHANNELS, DISCOVERY_PORT};
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JClass, JLongArray, JShortArray, JString};
-use jni::sys::jint;
+use jni::sys::{jboolean, jint};
 
-use crate::jitter::STATS_LEN;
+use crate::jitter::{MAX_BUFFER_MS, MIN_BUFFER_MS, STATS_LEN};
 use crate::server::{MAX_READ_FRAMES, Shared};
 
 struct Engine {
@@ -28,6 +28,12 @@ struct Engine {
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+fn requested_buffer_ms(buffer_ms: jint) -> u32 {
+    u32::try_from(buffer_ms)
+        .unwrap_or(15)
+        .clamp(MIN_BUFFER_MS, MAX_BUFFER_MS)
+}
 
 thread_local! {
     // JNI 读取发生在单个音频线程，复用一个缓冲区，避免每次调用清零 7 KiB。
@@ -112,7 +118,7 @@ pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeStart<'ca
             if port == 0 {
                 return Ok(-4);
             }
-            let buffer_ms = u32::try_from(buffer_ms).unwrap_or(30).clamp(15, 200);
+            let buffer_ms = requested_buffer_ms(buffer_ms);
             Ok(match engine_start(port, name, buffer_ms) {
                 Ok(()) => 0,
                 Err(code) => code,
@@ -185,6 +191,19 @@ pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeGetStats<
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeSetWiredFast<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    enabled: jboolean,
+) -> jint {
+    let Some(shared) = current_shared() else {
+        return -1;
+    };
+    shared.set_wired_fast(enabled);
+    0
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeSetBufferMs<'caller>(
     _unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -216,6 +235,16 @@ mod tests {
     }
 
     #[test]
+    fn buffer_request_clamps_to_supported_range() {
+        assert_eq!(requested_buffer_ms(-1), 15, "负数回退默认值");
+        assert_eq!(requested_buffer_ms(0), 10);
+        assert_eq!(requested_buffer_ms(9), 10);
+        assert_eq!(requested_buffer_ms(10), 10);
+        assert_eq!(requested_buffer_ms(100), 100);
+        assert_eq!(requested_buffer_ms(201), 200);
+    }
+
+    #[test]
     fn engine_receives_udp_packets_and_feeds_reader() {
         let _guard = test_lock();
         let port = 47_990;
@@ -234,6 +263,7 @@ mod tests {
         let frames = shared.read(&mut out);
         assert_eq!(frames, 480);
         assert!(out.iter().all(|sample| *sample == 100));
+        assert_eq!(shared.stats()[7], 1, "UDP 包应标记为无线链路");
         engine_stop();
         assert!(current_shared().is_none());
     }
@@ -259,6 +289,7 @@ mod tests {
         let frames = shared.read(&mut out);
         assert_eq!(frames, 480);
         assert!(out.iter().all(|sample| *sample == 200));
+        assert_eq!(shared.stats()[7], 2, "TCP 包应标记为有线链路");
         drop(stream);
         engine_stop();
         assert!(current_shared().is_none());

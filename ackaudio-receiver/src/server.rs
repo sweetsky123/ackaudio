@@ -1,7 +1,7 @@
 //! Android 接收服务：UDP 与 USB TCP 收包、发现应答与共享抖动缓冲。
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ pub struct Shared {
     cv: Condvar,
     running: AtomicBool,
     waiting: AtomicBool,
+    link_kind: AtomicU8,
 }
 
 impl Shared {
@@ -32,6 +33,7 @@ impl Shared {
             cv: Condvar::new(),
             running: AtomicBool::new(true),
             waiting: AtomicBool::new(false),
+            link_kind: AtomicU8::new(0),
         }
     }
 
@@ -40,11 +42,15 @@ impl Shared {
         self.cv.notify_all();
     }
 
-    pub fn push(&self, header: ackaudio_proto::AudioHeader, pcm: &[i16]) {
+    /// `wired` 为 true 表示包来自 USB TCP，否则来自无线 UDP。
+    pub fn push(&self, header: ackaudio_proto::AudioHeader, pcm: &[i16], wired: bool) {
         if !self.running.load(Ordering::Acquire) {
             return;
         }
+        self.link_kind
+            .store(if wired { 2 } else { 1 }, Ordering::Relaxed);
         let mut buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
+        buffer.set_link_wired(wired);
         buffer.push_packet(
             header.stream_id,
             header.sequence,
@@ -85,10 +91,20 @@ impl Shared {
         self.cv.notify_all();
     }
 
+    pub fn set_wired_fast(&self, enabled: bool) {
+        let mut buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
+        buffer.set_wired_fast(enabled);
+    }
+
     #[must_use]
     pub fn stats(&self) -> [i64; STATS_LEN] {
-        let buffer = self.buffer.lock().expect("jitter buffer mutex poisoned");
-        buffer.stats(Instant::now())
+        let mut stats = self
+            .buffer
+            .lock()
+            .expect("jitter buffer mutex poisoned")
+            .stats(Instant::now());
+        stats[7] = i64::from(self.link_kind.load(Ordering::Relaxed));
+        stats
     }
 }
 
@@ -155,7 +171,7 @@ pub fn run(
                             && samples <= pcm.len()
                             && packet.decode_pcm(&mut pcm[..samples]).is_ok()
                         {
-                            loop_shared.push(packet.header, &pcm[..samples]);
+                            loop_shared.push(packet.header, &pcm[..samples], false);
                         }
                     }
                 }
@@ -208,7 +224,7 @@ async fn handle_tcp_stream(mut stream: TcpStream, shared: &Shared) {
             && samples <= pcm.len()
             && parsed.decode_pcm(&mut pcm[..samples]).is_ok()
         {
-            shared.push(parsed.header, &pcm[..samples]);
+            shared.push(parsed.header, &pcm[..samples], true);
         }
     }
 }

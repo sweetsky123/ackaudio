@@ -10,10 +10,12 @@ use ackaudio_proto::SAMPLE_RATE;
 const MAX_LOSS_PACKETS: u32 = 20;
 const STREAM_SWITCH_GRACE: Duration = Duration::from_millis(500);
 const ACTIVE_TIMEOUT: Duration = Duration::from_secs(1);
-const MIN_BUFFER_MS: u32 = 10;
-const MAX_BUFFER_MS: u32 = 200;
+pub(crate) const MIN_BUFFER_MS: u32 = 10;
+pub(crate) const MAX_BUFFER_MS: u32 = 200;
 const AUTO_RAISE_STEP_MS: u32 = 5;
 const AUTO_MAX_MS: u32 = 60;
+const DECAY_STABLE_MS: u64 = 30;
+const DECAY_STABLE_FRAMES: u64 = DECAY_STABLE_MS * SAMPLE_RATE as u64;
 
 /// 200 ms 目标缓冲最多保存 3 倍帧数，再加一个数据包和隐藏余量。
 /// 32768 帧可以覆盖全部合法状态，避免热路径扩容。
@@ -97,7 +99,11 @@ impl SampleRing {
 pub struct JitterBuffer {
     samples: SampleRing,
     target_frames: usize,
+    base_target_frames: usize,
     auto_max_frames: usize,
+    wired_fast: bool,
+    link_wired: bool,
+    stable_frames: u64,
     started: bool,
     stream_id: u32,
     synced: bool,
@@ -118,7 +124,11 @@ impl JitterBuffer {
         Self {
             samples: SampleRing::new(),
             target_frames,
+            base_target_frames: target_frames,
             auto_max_frames: auto_max_frames(target_ms),
+            wired_fast: false,
+            link_wired: false,
+            stable_frames: 0,
             started: false,
             stream_id: 0,
             synced: false,
@@ -135,8 +145,25 @@ impl JitterBuffer {
     }
 
     pub fn set_target_ms(&mut self, ms: u32) {
-        self.target_frames = ms_to_frames(ms);
+        let frames = ms_to_frames(ms);
+        self.base_target_frames = frames;
+        self.target_frames = frames;
         self.auto_max_frames = auto_max_frames(ms);
+        self.stable_frames = 0;
+    }
+
+    /// 是否启用高风险有线策略：USB 链路稳定后逐步降回用户缓冲。
+    pub fn set_wired_fast(&mut self, enabled: bool) {
+        self.wired_fast = enabled;
+        self.stable_frames = 0;
+    }
+
+    /// 记录当前流来自 USB TCP 还是无线 UDP。
+    pub fn set_link_wired(&mut self, wired: bool) {
+        if self.link_wired != wired {
+            self.link_wired = wired;
+            self.stable_frames = 0;
+        }
     }
 
     #[must_use]
@@ -229,10 +256,12 @@ impl JitterBuffer {
         let required = frames * 2;
         if self.samples.len() >= required {
             self.samples.pop_into(&mut out[..required]);
+            self.note_stable_frames(frames);
             return Some(frames);
         }
         self.started = false;
         self.underruns += 1;
+        self.stable_frames = 0;
         self.raise_target_after_underrun();
         self.samples.clear();
         out.fill(0);
@@ -256,10 +285,27 @@ impl JitterBuffer {
         ]
     }
 
-    /// 欠载后小幅上调目标缓冲，最多到 60 ms。只升不降，避免来回抖动。
+    /// 欠载后小幅上调目标缓冲，最多到 60 ms。
     fn raise_target_after_underrun(&mut self) {
         let step = frames_for_ms(AUTO_RAISE_STEP_MS);
         self.target_frames = (self.target_frames + step).min(self.auto_max_frames);
+    }
+
+    /// 有线极速模式下，连续稳定播放 30 秒后向用户设定值回落 5 ms。
+    fn note_stable_frames(&mut self, frames: usize) {
+        if !(self.wired_fast && self.link_wired) || self.target_frames <= self.base_target_frames {
+            self.stable_frames = 0;
+            return;
+        }
+        self.stable_frames = self.stable_frames.saturating_add(frames as u64);
+        if self.stable_frames >= DECAY_STABLE_FRAMES {
+            let step = frames_for_ms(AUTO_RAISE_STEP_MS);
+            self.target_frames = self
+                .target_frames
+                .saturating_sub(step)
+                .max(self.base_target_frames);
+            self.stable_frames = 0;
+        }
     }
 
     fn start_stream(&mut self, stream_id: u32) {
@@ -500,5 +546,58 @@ mod tests {
         let stats = buf.stats(t0 + Duration::from_millis(600));
         assert_eq!(stats[2], 2, "旧流超时后接受新流");
         assert_eq!(buf.buffered_frames(), 240);
+    }
+    #[test]
+    fn wired_fast_decays_to_base_after_stable_playback() {
+        let mut buf = JitterBuffer::new(10);
+        buf.raise_target_after_underrun();
+        assert_eq!(buf.stats(Instant::now())[1], 720);
+        buf.set_wired_fast(true);
+        buf.set_link_wired(true);
+        buf.note_stable_frames(DECAY_STABLE_FRAMES as usize - 1);
+        assert_eq!(buf.stats(Instant::now())[1], 720);
+        buf.note_stable_frames(1);
+        assert_eq!(
+            buf.stats(Instant::now())[1],
+            480,
+            "稳定 30 秒后回落到用户 10 ms"
+        );
+        buf.set_link_wired(false);
+        buf.raise_target_after_underrun();
+        buf.note_stable_frames(DECAY_STABLE_FRAMES as usize * 2);
+        assert_eq!(buf.stats(Instant::now())[1], 720, "无线链路不自动回落");
+        buf.set_link_wired(true);
+        buf.set_wired_fast(false);
+        buf.note_stable_frames(DECAY_STABLE_FRAMES as usize * 2);
+        assert_eq!(buf.stats(Instant::now())[1], 720, "关闭选项后不自动回落");
+    }
+
+    #[test]
+    fn sequence_and_timestamp_wrap_are_continuous() {
+        let mut buf = JitterBuffer::new(10);
+        let start_ts = u32::MAX - 239;
+        buf.push_packet(7, u32::MAX, start_ts, &packet(1), Instant::now());
+        buf.push_packet(7, 0, start_ts.wrapping_add(240), &packet(2), Instant::now());
+        assert_eq!(buf.buffered_frames(), 480);
+        assert_eq!(buf.stats(Instant::now())[3], 0, "回绕不算丢包");
+        buf.push_packet(7, 1, start_ts.wrapping_add(480), &packet(3), Instant::now());
+        assert_eq!(buf.buffered_frames(), 720);
+    }
+
+    #[test]
+    fn empty_or_odd_pcm_is_ignored() {
+        let mut buf = JitterBuffer::new(10);
+        buf.push_packet(7, 0, 0, &[], Instant::now());
+        buf.push_packet(7, 0, 0, &[1i16, 2, 3], Instant::now());
+        assert_eq!(buf.buffered_frames(), 0);
+        assert_eq!(buf.stats(Instant::now())[2], 0);
+    }
+
+    #[test]
+    fn buffer_target_clamps_to_supported_range() {
+        let mut buf = JitterBuffer::new(1);
+        assert_eq!(buf.stats(Instant::now())[1], 480, "下限 10 ms");
+        buf.set_target_ms(999);
+        assert_eq!(buf.stats(Instant::now())[1], 9_600, "上限 200 ms");
     }
 }
