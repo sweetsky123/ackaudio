@@ -29,8 +29,8 @@ data class ReceiverUiState(
     val running: Boolean = false,
     val streamActive: Boolean = false,
     val bufferedMs: Int = 0,
-    val targetMs: Int = 30,
-    val desiredBufferMs: Int = 30,
+    val targetMs: Int = 20,
+    val desiredBufferMs: Int = 20,
     val volume: Float = 1f,
     val packets: Long = 0,
     val lost: Long = 0,
@@ -50,8 +50,8 @@ data class ReceiverUiState(
 object ReceiverEngine {
     const val AUDIO_PORT = 47800
     const val SAMPLE_RATE = 48000
-    private const val FRAMES_PER_READ = 480 // 10 ms
-    private const val MIN_BUFFER_MS = 15
+    private const val FRAMES_PER_READ = 240 // 5 ms
+    private const val MIN_BUFFER_MS = 10
     private const val MAX_BUFFER_MS = 100
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -75,7 +75,7 @@ object ReceiverEngine {
         val app = context.applicationContext
         appContext = app
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val bufferMs = prefs.getInt(KEY_BUFFER_MS, 30).coerceIn(MIN_BUFFER_MS, MAX_BUFFER_MS)
+        val bufferMs = prefs.getInt(KEY_BUFFER_MS, 20).coerceIn(MIN_BUFFER_MS, MAX_BUFFER_MS)
         val volume = prefs.getFloat(KEY_VOLUME, 1f).coerceIn(0f, 1f)
         _state.update { it.copy(desiredBufferMs = bufferMs, targetMs = bufferMs, volume = volume) }
         initialized = true
@@ -318,8 +318,8 @@ object ReceiverEngine {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuffer <= 0) return null
-        // 至少容纳两次读取，20 ms。再小会在写入阻塞时增加欠载概率。
-        val bufferBytes = max(minBuffer, FRAMES_PER_READ * 2 * 2 * 2)
+        // 至少容纳三次读取，15 ms。硬件最小缓冲更大时以硬件为准。
+        val bufferBytes = max(minBuffer, FRAMES_PER_READ * 2 * 2 * 3)
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)

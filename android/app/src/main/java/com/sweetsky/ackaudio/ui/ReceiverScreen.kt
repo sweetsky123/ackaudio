@@ -99,7 +99,7 @@ fun ReceiverScreen() {
             VolumeCard(state)
             TipsCard()
             Text(
-                text = "电脑端 rockbox-dsp 处理，手机端低延迟输出",
+                text = "电脑端按模式处理音频，手机端 5 ms 分块低延迟输出",
                 modifier = Modifier.fillMaxWidth(),
                 textAlign = TextAlign.Center,
                 fontSize = 11.sp,
@@ -316,7 +316,7 @@ private fun BufferCard(state: ReceiverUiState) {
         }
         val sliderState = rememberSliderState(
             value = state.desiredBufferMs.toFloat(),
-            steps = 16,
+            steps = 17,
             trackRange = ReceiverEngine.MIN_ALLOWED_BUFFER_MS.toFloat()..
                 ReceiverEngine.MAX_ALLOWED_BUFFER_MS.toFloat(),
         )
@@ -341,7 +341,7 @@ private fun BufferCard(state: ReceiverUiState) {
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "缓冲越大越不容易卡顿，代价是声音晚一点到。运行中也可以调整。",
+            text = "默认 20 ms。USB 可尝试 10 到 15 ms，无线建议 20 ms 以上。运行中也能调整。",
             fontSize = 12.sp,
             lineHeight = 18.sp,
             color = AppMuted,
