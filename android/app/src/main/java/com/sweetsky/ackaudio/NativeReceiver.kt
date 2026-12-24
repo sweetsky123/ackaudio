@@ -16,3 +16,5 @@ external fun nativeRead(out: ShortArray, frames: Int): Int
 external fun nativeGetStats(): LongArray
 
 external fun nativeSetBufferMs(bufferMs: Int): Int
+
+external fun nativeSetWiredFast(enabled: Boolean): Int

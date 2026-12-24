@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -201,7 +202,11 @@ private fun StatusCard(
             }
             Spacer(Modifier.height(12.dp))
             Text(
-                text = "目标缓冲 ${state.targetMs} ms，5 ms 音频包，无线与 USB 同时可用",
+                text = "目标缓冲 ${state.targetMs} ms，5 ms 音频包，" + when {
+                    !state.streamActive -> "等待电脑数据"
+                    state.wiredLink -> "当前链路 USB 数据线"
+                    else -> "当前链路 无线 Wi-Fi"
+                },
                 fontSize = 12.sp,
                 color = AppMuted,
             )
@@ -349,6 +354,26 @@ private fun BufferCard(state: ReceiverUiState) {
             } else {
                 "默认 15 ms，遇到欠载自动上调，最高 60 ms。USB 可试 10 到 15 ms。"
             },
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            color = AppMuted,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = state.wiredFast,
+                onCheckedChange = { ReceiverEngine.setWiredFast(it) },
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = "有线极速自适应",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = AppText,
+            )
+        }
+        Text(
+            text = "仅 USB 链路生效：欠载自动上调，连续稳定 30 秒后逐步回落到设定值。链路差时可能反复波动。",
             fontSize = 12.sp,
             lineHeight = 18.sp,
             color = AppMuted,

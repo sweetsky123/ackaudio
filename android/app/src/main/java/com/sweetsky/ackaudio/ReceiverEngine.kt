@@ -38,6 +38,8 @@ data class ReceiverUiState(
     val dropped: Long = 0,
     val localIp: String = "未连接 Wi-Fi",
     val port: Int = 47800,
+    val wiredFast: Boolean = false,
+    val wiredLink: Boolean = false,
     val error: String? = null,
 )
 
@@ -77,7 +79,15 @@ object ReceiverEngine {
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val bufferMs = prefs.getInt(KEY_BUFFER_MS, 15).coerceIn(MIN_BUFFER_MS, MAX_BUFFER_MS)
         val volume = prefs.getFloat(KEY_VOLUME, 1f).coerceIn(0f, 1f)
-        _state.update { it.copy(desiredBufferMs = bufferMs, targetMs = bufferMs, volume = volume) }
+        val wiredFast = prefs.getBoolean(KEY_WIRED_FAST, false)
+        _state.update {
+            it.copy(
+                desiredBufferMs = bufferMs,
+                targetMs = bufferMs,
+                volume = volume,
+                wiredFast = wiredFast,
+            )
+        }
         initialized = true
     }
 
@@ -145,6 +155,10 @@ object ReceiverEngine {
                 error = null,
             )
         }
+        try {
+            nativeSetWiredFast(_state.value.wiredFast)
+        } catch (_: Throwable) {
+        }
         startAudioThread()
         startStatsPolling()
     }
@@ -196,6 +210,18 @@ object ReceiverEngine {
             }
         }
         if (persist) persist { putInt(KEY_BUFFER_MS, clamped) }
+    }
+
+    /** 仅 USB 有线链路生效的高风险策略：稳定后逐步降缓冲。 */
+    fun setWiredFast(enabled: Boolean) {
+        _state.update { it.copy(wiredFast = enabled) }
+        if (_state.value.running) {
+            try {
+                nativeSetWiredFast(enabled)
+            } catch (_: Throwable) {
+            }
+        }
+        persist { putBoolean(KEY_WIRED_FAST, enabled) }
     }
 
     fun setVolume(volume: Float, persist: Boolean = true) {
@@ -303,6 +329,7 @@ object ReceiverEngine {
                             underruns = stats[4],
                             dropped = stats[5],
                             streamActive = stats[6] == 1L,
+                            wiredLink = stats.size >= 8 && stats[7] == 2L,
                         )
                     }
                 }
@@ -412,4 +439,5 @@ object ReceiverEngine {
     private const val PREFS_NAME = "ackaudio"
     private const val KEY_BUFFER_MS = "buffer_ms"
     private const val KEY_VOLUME = "volume"
+    private const val KEY_WIRED_FAST = "wired_fast"
 }
