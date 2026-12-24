@@ -22,6 +22,7 @@ pub struct Shared {
     buffer: Mutex<JitterBuffer>,
     cv: Condvar,
     running: AtomicBool,
+    waiting: AtomicBool,
 }
 
 impl Shared {
@@ -30,6 +31,7 @@ impl Shared {
             buffer: Mutex::new(JitterBuffer::new(target_ms)),
             cv: Condvar::new(),
             running: AtomicBool::new(true),
+            waiting: AtomicBool::new(false),
         }
     }
 
@@ -51,7 +53,10 @@ impl Shared {
             Instant::now(),
         );
         drop(buffer);
-        self.cv.notify_one();
+        // 只有音频线程阻塞在条件变量时才唤醒，避免每个包都做一次无效通知。
+        if self.waiting.swap(false, Ordering::AcqRel) {
+            self.cv.notify_one();
+        }
     }
 
     pub fn read(&self, out: &mut [i16]) -> usize {
@@ -63,10 +68,12 @@ impl Shared {
             if let Some(frames) = buffer.try_read(out) {
                 return frames;
             }
+            self.waiting.store(true, Ordering::Release);
             buffer = self
                 .cv
                 .wait(buffer)
                 .expect("jitter buffer mutex poisoned while waiting");
+            self.waiting.store(false, Ordering::Relaxed);
         }
     }
 

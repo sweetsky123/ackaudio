@@ -12,6 +12,8 @@ const STREAM_SWITCH_GRACE: Duration = Duration::from_millis(500);
 const ACTIVE_TIMEOUT: Duration = Duration::from_secs(1);
 const MIN_BUFFER_MS: u32 = 10;
 const MAX_BUFFER_MS: u32 = 200;
+const AUTO_RAISE_STEP_MS: u32 = 5;
+const AUTO_MAX_MS: u32 = 60;
 
 /// 200 ms 目标缓冲最多保存 3 倍帧数，再加一个数据包和隐藏余量。
 /// 32768 帧可以覆盖全部合法状态，避免热路径扩容。
@@ -95,6 +97,7 @@ impl SampleRing {
 pub struct JitterBuffer {
     samples: SampleRing,
     target_frames: usize,
+    auto_max_frames: usize,
     started: bool,
     stream_id: u32,
     synced: bool,
@@ -111,9 +114,11 @@ pub struct JitterBuffer {
 
 impl JitterBuffer {
     pub fn new(target_ms: u32) -> Self {
+        let target_frames = ms_to_frames(target_ms);
         Self {
             samples: SampleRing::new(),
-            target_frames: ms_to_frames(target_ms),
+            target_frames,
+            auto_max_frames: auto_max_frames(target_ms),
             started: false,
             stream_id: 0,
             synced: false,
@@ -131,6 +136,7 @@ impl JitterBuffer {
 
     pub fn set_target_ms(&mut self, ms: u32) {
         self.target_frames = ms_to_frames(ms);
+        self.auto_max_frames = auto_max_frames(ms);
     }
 
     #[must_use]
@@ -227,6 +233,7 @@ impl JitterBuffer {
         }
         self.started = false;
         self.underruns += 1;
+        self.raise_target_after_underrun();
         self.samples.clear();
         out.fill(0);
         Some(frames)
@@ -247,6 +254,12 @@ impl JitterBuffer {
             i64::from(active),
             0,
         ]
+    }
+
+    /// 欠载后小幅上调目标缓冲，最多到 60 ms。只升不降，避免来回抖动。
+    fn raise_target_after_underrun(&mut self) {
+        let step = frames_for_ms(AUTO_RAISE_STEP_MS);
+        self.target_frames = (self.target_frames + step).min(self.auto_max_frames);
     }
 
     fn start_stream(&mut self, stream_id: u32) {
@@ -311,9 +324,16 @@ impl JitterBuffer {
     }
 }
 
+fn frames_for_ms(ms: u32) -> usize {
+    (ms as usize * SAMPLE_RATE as usize) / 1000
+}
+
 fn ms_to_frames(ms: u32) -> usize {
-    let clamped = ms.clamp(MIN_BUFFER_MS, MAX_BUFFER_MS);
-    (clamped as usize * SAMPLE_RATE as usize) / 1000
+    frames_for_ms(ms.clamp(MIN_BUFFER_MS, MAX_BUFFER_MS))
+}
+
+fn auto_max_frames(target_ms: u32) -> usize {
+    ms_to_frames(target_ms.max(AUTO_MAX_MS))
 }
 
 #[cfg(test)]
@@ -395,7 +415,26 @@ mod tests {
         assert!(out.iter().all(|s| *s == 0));
         let stats = buf.stats(Instant::now());
         assert_eq!(stats[4], 1, "应记录一次欠载");
+        assert_eq!(stats[1], 960, "欠载后目标缓冲从 15 ms 自动升到 20 ms");
         assert_eq!(buf.buffered_frames(), 0);
+    }
+
+    #[test]
+    fn adaptive_target_rises_to_cap_and_resets_with_user_value() {
+        let mut buf = JitterBuffer::new(10);
+        for _ in 0..20 {
+            buf.raise_target_after_underrun();
+        }
+        assert_eq!(buf.stats(Instant::now())[1], 2_880, "自动目标上限为 60 ms");
+        buf.set_target_ms(25);
+        assert_eq!(buf.stats(Instant::now())[1], 1_200, "手动设置后回到用户值");
+        buf.set_target_ms(80);
+        buf.raise_target_after_underrun();
+        assert_eq!(
+            buf.stats(Instant::now())[1],
+            3_840,
+            "用户值高于上限时不自动改变"
+        );
     }
 
     #[test]
