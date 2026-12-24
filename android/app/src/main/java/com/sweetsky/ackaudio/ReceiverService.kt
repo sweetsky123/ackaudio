@@ -38,18 +38,25 @@ class ReceiverService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(),
-            serviceType,
-        )
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                serviceType,
+            )
+        } catch (_: Exception) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         acquireLocks()
         ReceiverEngine.startNative(applicationContext)
         if (!ReceiverEngine.state.value.running) {
             stopSelf()
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        // 被系统回收后尝试恢复接收任务；用户强行停止应用时系统不会重启。
+        return START_STICKY
     }
 
     override fun onDestroy() {

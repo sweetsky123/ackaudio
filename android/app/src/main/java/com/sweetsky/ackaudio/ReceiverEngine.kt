@@ -66,6 +66,9 @@ object ReceiverEngine {
     private var statsJob: Job? = null
 
     @Volatile
+    private var uiVisible = false
+
+    @Volatile
     private var audioRunning = false
 
     @Volatile
@@ -89,6 +92,19 @@ object ReceiverEngine {
             )
         }
         initialized = true
+    }
+
+    /** 界面可见时才轮询统计；退到后台后停止 JNI 查询和 UI 状态刷新。 */
+    @Synchronized
+    fun setUiVisible(visible: Boolean) {
+        if (uiVisible == visible) return
+        uiVisible = visible
+        if (visible) {
+            if (_state.value.running) startStatsPolling()
+        } else {
+            statsJob?.cancel()
+            statsJob = null
+        }
     }
 
     /** 由界面调用。启动前台服务，失败时把错误写进状态。 */
@@ -160,7 +176,9 @@ object ReceiverEngine {
         } catch (_: Throwable) {
         }
         startAudioThread()
-        startStatsPolling()
+        if (uiVisible) {
+            startStatsPolling()
+        }
     }
 
     @Synchronized
