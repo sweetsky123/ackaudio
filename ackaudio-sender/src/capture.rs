@@ -1135,4 +1135,38 @@ mod tests {
                 .collect::<Vec<i16>>()
         );
     }
+    #[test]
+    fn converter_handles_empty_truncated_and_silent_input() {
+        let mut converter = PcmConverter::new(format(SampleKind::Float32, 2, 8, 0));
+        let mut out = Vec::new();
+        converter.convert(&[], 0, false, &mut out);
+        assert!(out.is_empty());
+        converter.convert(&[0u8; 4], 1, false, &mut out);
+        assert_eq!(out, vec![0, 0]);
+        converter.convert(&[], 2, true, &mut out);
+        assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn packetizer_handles_empty_and_exact_multiple_chunks() {
+        let mut packetizer = Packetizer::new();
+        let mut sent: Vec<Vec<i16>> = Vec::new();
+        packetizer
+            .push(&[], |samples| {
+                sent.push(samples.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(sent.is_empty());
+        let chunk: Vec<i16> = (0..SAMPLES_PER_PACKET * 2).map(|i| i as i16).collect();
+        packetizer
+            .push(&chunk, |samples| {
+                sent.push(samples.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent.concat(), chunk);
+        assert!(packetizer.carry.is_empty());
+    }
 }

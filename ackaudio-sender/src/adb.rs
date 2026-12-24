@@ -215,4 +215,17 @@ ZX1G22\tunauthorized usb:1-3 transport_id:3
         assert!(parse_devices("List of devices attached\n\n").is_empty());
         assert!(parse_devices("").is_empty());
     }
+    #[test]
+    fn parses_device_without_model_and_unknown_state() {
+        let output = "List of devices attached
+abc123	device
+def456	recovery
+";
+        let devices = parse_devices(output);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].display_name, "Android 设备  abc123");
+        assert!(devices[0].usable);
+        assert_eq!(devices[1].display_name, "Android 设备  def456  recovery");
+        assert!(!devices[1].usable);
+    }
 }
