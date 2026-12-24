@@ -91,7 +91,7 @@ impl Default for PipelineConfig {
 
 /// Rockbox DSP 单例的封装。每条进程只能同时存在一个。
 pub struct AudioPipeline {
-    dsp: Dsp,
+    dsp: Option<Dsp>,
     output_rate: u32,
 }
 
@@ -136,7 +136,16 @@ impl AudioPipeline {
         }
 
         Self {
-            dsp,
+            dsp: Some(dsp),
+            output_rate: OUTPUT_SAMPLE_RATE,
+        }
+    }
+
+    /// 创建不经过 DSP 的直通管线。要求输入已是 48 kHz 立体声 S16。
+    #[must_use]
+    pub fn passthrough() -> Self {
+        Self {
+            dsp: None,
             output_rate: OUTPUT_SAMPLE_RATE,
         }
     }
@@ -152,12 +161,19 @@ impl AudioPipeline {
         if input.is_empty() {
             return;
         }
-        self.dsp.process(input, out);
+        match &mut self.dsp {
+            Some(dsp) => {
+                dsp.process(input, out);
+            }
+            None => out.extend_from_slice(input),
+        }
     }
 
     /// 丢弃管线内部缓冲。停止传输时调用。
     pub fn flush(&mut self) {
-        self.dsp.flush();
+        if let Some(dsp) = &mut self.dsp {
+            dsp.flush();
+        }
     }
 }
 
@@ -239,6 +255,17 @@ mod tests {
         assert!(!out.is_empty());
         assert!(out.len() > input.len());
         assert!(out.len() < input.len() * 12 / 10 + 8192);
+        assert_eq!(pipeline.output_rate(), OUTPUT_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn passthrough_copies_samples_unchanged() {
+        let mut pipeline = AudioPipeline::passthrough();
+        let input: Vec<i16> = (0..2048).map(|i| (i as i16).wrapping_mul(17)).collect();
+        let mut out = Vec::new();
+        pipeline.process(&input, &mut out);
+        assert_eq!(out, input);
+        pipeline.flush();
         assert_eq!(pipeline.output_rate(), OUTPUT_SAMPLE_RATE);
     }
 
