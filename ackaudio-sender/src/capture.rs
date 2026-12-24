@@ -27,8 +27,9 @@ use crate::adb::AdbForward;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
@@ -391,6 +392,119 @@ fn send_audio_packet(
 ///
 /// # Safety
 /// 调用线程必须先完成 COM 初始化，且 `output` 与 `shared` 在调用期间保持有效。
+struct CaptureInit {
+    event: Option<EventGuard>,
+    event_mode: bool,
+    format: WasapiFormat,
+}
+
+fn direct_format() -> WasapiFormat {
+    WasapiFormat {
+        kind: SampleKind::Pcm16,
+        channels: 2,
+        sample_rate: OUTPUT_SAMPLE_RATE,
+        block_align: 4,
+        channel_mask: 0,
+    }
+}
+
+/// 初始化回环流。极速直通时优先让音频引擎直接输出 48 kHz S16。
+///
+/// # Safety
+/// 调用线程必须已初始化 COM，`client` 有效，`mix_raw` 指向有效的混音格式结构。
+unsafe fn initialize_capture(
+    client: &IAudioClient,
+    mix_raw: *const WAVEFORMATEX,
+    mix_format: &WasapiFormat,
+    buffer_duration: i64,
+    low_latency: bool,
+) -> Result<CaptureInit, String> {
+    let direct_raw = WAVEFORMATEX {
+        wFormatTag: 1,
+        nChannels: 2,
+        nSamplesPerSec: OUTPUT_SAMPLE_RATE,
+        nAvgBytesPerSec: OUTPUT_SAMPLE_RATE * 4,
+        nBlockAlign: 4,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    let convert_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let event_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    let direct_fmt = direct_format();
+    let mut attempts: Vec<(*const WAVEFORMATEX, u32, WasapiFormat, bool)> = Vec::new();
+    if low_latency {
+        attempts.push((
+            &direct_raw as *const WAVEFORMATEX,
+            convert_flags | event_flag,
+            direct_fmt.clone(),
+            true,
+        ));
+        attempts.push((
+            &direct_raw as *const WAVEFORMATEX,
+            convert_flags,
+            direct_fmt,
+            false,
+        ));
+    }
+    attempts.push((
+        mix_raw,
+        AUDCLNT_STREAMFLAGS_LOOPBACK | event_flag,
+        mix_format.clone(),
+        true,
+    ));
+    attempts.push((
+        mix_raw,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
+        mix_format.clone(),
+        false,
+    ));
+
+    let mut last_error = None;
+    for (raw, flags, format, use_event) in attempts {
+        // SAFETY: raw 指向的格式结构在当前函数内保持存活，client 有效。
+        let result = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                buffer_duration,
+                0,
+                raw,
+                None,
+            )
+        };
+        match result {
+            Ok(()) => {
+                if !use_event {
+                    return Ok(CaptureInit {
+                        event: None,
+                        event_mode: false,
+                        format,
+                    });
+                }
+                // SAFETY: 创建匿名事件无额外前置条件，句柄由 EventGuard 关闭。
+                let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                    .map_err(|e| format!("创建音频事件失败: {e}"))?;
+                let guard = EventGuard(handle);
+                // SAFETY: handle 有效，client 已完成初始化且尚未启动。
+                unsafe { client.SetEventHandle(handle) }
+                    .map_err(|e| format!("绑定音频事件失败: {e}"))?;
+                return Ok(CaptureInit {
+                    event: Some(guard),
+                    event_mode: true,
+                    format,
+                });
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(format!(
+        "启动回环采集失败: {}",
+        last_error.map_or_else(|| "未知错误".to_owned(), |e| e.to_string())
+    ))
+}
+
 /// 采集默认播放设备的回环数据并发送。
 ///
 /// # Safety
@@ -435,47 +549,12 @@ unsafe fn capture_loop(
     let periods = (target_buffer + period - 1) / period;
     let buffer_duration = (periods * period).max(period * 2);
 
-    let event_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-    let mut event: Option<EventGuard> = None;
-    let mut event_mode = false;
-    // SAFETY: client 与 mix_raw 均有效，mix_raw 在调用期间保持存活。
-    let event_init = unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            event_flags,
-            buffer_duration,
-            0,
-            mix_raw,
-            None,
-        )
-    };
-    match event_init {
-        Ok(()) => {
-            // SAFETY: 创建匿名事件不需要额外前置条件，句柄由 EventGuard 关闭。
-            let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-                .map_err(|e| format!("创建音频事件失败: {e}"))?;
-            let guard = EventGuard(handle);
-            // SAFETY: handle 是刚创建的有效事件句柄，client 尚未启动。
-            unsafe { client.SetEventHandle(handle) }
-                .map_err(|e| format!("绑定音频事件失败: {e}"))?;
-            event = Some(guard);
-            event_mode = true;
-        }
-        Err(_) => {
-            // SAFETY: 事件模式初始化失败后可重新初始化，mix_raw 仍然有效。
-            unsafe {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    buffer_duration,
-                    0,
-                    mix_raw,
-                    None,
-                )
-            }
-            .map_err(|e| format!("启动回环采集失败: {e}"))?;
-        }
-    }
+    // SAFETY: client 已创建，mix_raw 有效且在本函数内保持存活。
+    let init =
+        unsafe { initialize_capture(&client, mix_raw, &format, buffer_duration, low_latency) }?;
+    let event = init.event;
+    let event_mode = init.event_mode;
+    let format = init.format;
 
     // SAFETY: client 已完成初始化，IAudioCaptureClient 是其支持的接口。
     let capture: IAudioCaptureClient =
@@ -488,7 +567,7 @@ unsafe fn capture_loop(
     // SAFETY: client 与采集接口均已完成初始化。
     unsafe { client.Start() }.map_err(|e| format!("启动音频采集失败: {e}"))?;
 
-    // 48 kHz 混音在极速直通模式下完全跳过 DSP，只做浮点到 S16 转换。
+    // 极速直通且格式已是 48 kHz S16 时完全跳过 DSP。
     let mut pipeline = if low_latency && format.sample_rate == OUTPUT_SAMPLE_RATE {
         AudioPipeline::passthrough()
     } else {
@@ -551,8 +630,14 @@ unsafe fn capture_loop(
                     &[]
                 };
                 converter.convert(raw, frames as usize, !valid, &mut stereo);
-                pipeline.process(&stereo, &mut processed);
-                let send_result = packetizer.push(&processed, |samples| {
+                // 直通模式直接把转换结果送入分帧器，省掉一次整块复制。
+                let samples: &[i16] = if pipeline.is_passthrough() {
+                    &stereo
+                } else {
+                    pipeline.process(&stereo, &mut processed);
+                    &processed
+                };
+                let send_result = packetizer.push(samples, |samples| {
                     send_audio_packet(
                         samples,
                         output,
@@ -804,6 +889,14 @@ impl PcmConverter {
             return;
         }
         let channels = self.format.channels;
+        // WASAPI 自动转换后的 48 kHz S16 双声道格式，直接按 4 字节帧复制。
+        if self.format.kind == SampleKind::Pcm16 && channels == 2 && bytes_per_frame == 4 {
+            for chunk in data[..frames * 4].as_chunks::<4>().0 {
+                out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                out.push(i16::from_le_bytes([chunk[2], chunk[3]]));
+            }
+            return;
+        }
         // 常见混音格式是双声道 32 位浮点，直接按 8 字节帧批量转换。
         if self.format.kind == SampleKind::Float32 && channels == 2 && bytes_per_frame == 8 {
             let frames_bytes = &data[..frames * 8];
@@ -966,6 +1059,15 @@ mod tests {
         let mut out = Vec::new();
         converter.convert(&bytes, 3, false, &mut out);
         assert_eq!(out, vec![16384, -16384, 32767, -32767, 0, 0]);
+    }
+
+    #[test]
+    fn pcm16_stereo_fast_path_preserves_channels() {
+        let mut converter = PcmConverter::new(format(SampleKind::Pcm16, 2, 4, 0));
+        let bytes = [0x00, 0x40, 0x00, 0xC0, 0x00, 0xC0, 0x00, 0x40];
+        let mut out = Vec::new();
+        converter.convert(&bytes, 2, false, &mut out);
+        assert_eq!(out, vec![16384, -16384, -16384, 16384]);
     }
 
     #[test]
