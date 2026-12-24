@@ -324,7 +324,10 @@ private fun BufferCard(state: ReceiverUiState) {
         Slider(
             state = sliderState,
             onValueChange = {
-                ReceiverEngine.setBufferMs(ReceiverEngine.normalizeBufferMs(it))
+                ReceiverEngine.setBufferMs(ReceiverEngine.normalizeBufferMs(it), persist = false)
+            },
+            onValueChangeFinished = {
+                ReceiverEngine.setBufferMs(ReceiverEngine.state.value.desiredBufferMs)
             },
             colors = SliderDefaults.colors(
                 thumbColor = AppGreen,
@@ -341,7 +344,11 @@ private fun BufferCard(state: ReceiverUiState) {
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "默认 20 ms。USB 可尝试 10 到 15 ms，无线建议 20 ms 以上。运行中也能调整。",
+            text = if (state.targetMs != state.desiredBufferMs) {
+                "已自动上调到 ${state.targetMs} ms 抵抗抖动，重新启动后回到设定值。"
+            } else {
+                "默认 15 ms，遇到欠载自动上调，最高 60 ms。USB 可试 10 到 15 ms。"
+            },
             fontSize = 12.sp,
             lineHeight = 18.sp,
             color = AppMuted,
@@ -377,7 +384,10 @@ private fun VolumeCard(state: ReceiverUiState) {
         sliderState.value = state.volume
         Slider(
             state = sliderState,
-            onValueChange = { ReceiverEngine.setVolume(it) },
+            onValueChange = { ReceiverEngine.setVolume(it, persist = false) },
+            onValueChangeFinished = {
+                ReceiverEngine.setVolume(ReceiverEngine.state.value.volume)
+            },
             colors = SliderDefaults.colors(
                 thumbColor = AppGreen,
                 activeTrackColor = AppGreen,

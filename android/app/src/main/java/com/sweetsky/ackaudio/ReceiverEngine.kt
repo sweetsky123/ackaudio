@@ -29,8 +29,8 @@ data class ReceiverUiState(
     val running: Boolean = false,
     val streamActive: Boolean = false,
     val bufferedMs: Int = 0,
-    val targetMs: Int = 20,
-    val desiredBufferMs: Int = 20,
+    val targetMs: Int = 15,
+    val desiredBufferMs: Int = 15,
     val volume: Float = 1f,
     val packets: Long = 0,
     val lost: Long = 0,
@@ -75,7 +75,7 @@ object ReceiverEngine {
         val app = context.applicationContext
         appContext = app
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val bufferMs = prefs.getInt(KEY_BUFFER_MS, 20).coerceIn(MIN_BUFFER_MS, MAX_BUFFER_MS)
+        val bufferMs = prefs.getInt(KEY_BUFFER_MS, 15).coerceIn(MIN_BUFFER_MS, MAX_BUFFER_MS)
         val volume = prefs.getFloat(KEY_VOLUME, 1f).coerceIn(0f, 1f)
         _state.update { it.copy(desiredBufferMs = bufferMs, targetMs = bufferMs, volume = volume) }
         initialized = true
@@ -186,7 +186,7 @@ object ReceiverEngine {
         }
     }
 
-    fun setBufferMs(bufferMs: Int) {
+    fun setBufferMs(bufferMs: Int, persist: Boolean = true) {
         val clamped = bufferMs.coerceIn(MIN_BUFFER_MS, MAX_BUFFER_MS)
         _state.update { it.copy(desiredBufferMs = clamped) }
         if (_state.value.running) {
@@ -195,10 +195,10 @@ object ReceiverEngine {
             } catch (_: Throwable) {
             }
         }
-        persist { putInt(KEY_BUFFER_MS, clamped) }
+        if (persist) persist { putInt(KEY_BUFFER_MS, clamped) }
     }
 
-    fun setVolume(volume: Float) {
+    fun setVolume(volume: Float, persist: Boolean = true) {
         val clamped = volume.coerceIn(0f, 1f)
         _state.update { it.copy(volume = clamped) }
         audioTrack?.let { track ->
@@ -207,7 +207,7 @@ object ReceiverEngine {
             } catch (_: Exception) {
             }
         }
-        persist { putFloat(KEY_VOLUME, clamped) }
+        if (persist) persist { putFloat(KEY_VOLUME, clamped) }
     }
 
     private fun startAudioThread() {
