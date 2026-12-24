@@ -155,6 +155,11 @@ impl AudioPipeline {
         self.output_rate
     }
 
+    #[must_use]
+    pub fn is_passthrough(&self) -> bool {
+        self.dsp.is_none()
+    }
+
     /// 处理一段交错立体声 S16。输出由调用方复用缓冲区。
     pub fn process(&mut self, input: &[i16], out: &mut Vec<i16>) {
         out.clear();
