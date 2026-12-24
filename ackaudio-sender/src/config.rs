@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub usb_serial: String,
     #[serde(default)]
     pub adb_path: String,
+    #[serde(default)]
+    pub low_latency: bool,
 }
 
 fn default_port() -> u16 {
@@ -53,6 +55,7 @@ impl Default for AppConfig {
             transport: default_transport(),
             usb_serial: String::new(),
             adb_path: String::new(),
+            low_latency: false,
         }
     }
 }
@@ -103,6 +106,7 @@ mod tests {
         assert_eq!(config.transport, "wifi");
         assert!(config.usb_serial.is_empty());
         assert!(config.adb_path.is_empty());
+        assert!(!config.low_latency);
     }
 
     #[test]
@@ -118,6 +122,7 @@ mod tests {
             transport: "usb".to_owned(),
             usb_serial: "R58M123ABC".to_owned(),
             adb_path: r"C:\Android\platform-tools\adb.exe".to_owned(),
+            low_latency: true,
         };
         save_to(&path, &config).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -129,6 +134,7 @@ mod tests {
         assert_eq!(loaded.transport, "usb");
         assert_eq!(loaded.usb_serial, config.usb_serial);
         assert_eq!(loaded.adb_path, config.adb_path);
+        assert!(loaded.low_latency);
         let _ = fs::remove_dir_all(dir);
     }
 }

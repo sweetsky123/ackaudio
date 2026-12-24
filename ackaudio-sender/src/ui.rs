@@ -58,6 +58,7 @@ pub struct SenderApp {
     preset: EqPreset,
     crossfeed: bool,
     limiter: bool,
+    low_latency: bool,
     sender: Option<SenderHandle>,
     snapshot: Option<SenderSnapshot>,
     failure_logged: bool,
@@ -93,6 +94,7 @@ impl SenderApp {
             preset: EqPreset::from_key(&saved.preset),
             crossfeed: saved.crossfeed,
             limiter: saved.limiter,
+            low_latency: saved.low_latency,
             sender: None,
             snapshot: None,
             failure_logged: false,
@@ -127,6 +129,7 @@ impl SenderApp {
             preset: self.preset.key().to_owned(),
             crossfeed: self.crossfeed,
             limiter: self.limiter,
+            low_latency: self.low_latency,
             transport: self.transport.key().to_owned(),
             usb_serial: self.usb_serial.trim().to_owned(),
             adb_path: self.adb_path.trim().to_owned(),
@@ -228,13 +231,23 @@ impl SenderApp {
             }
         };
         self.persist_config();
-        let request = CaptureRequest {
-            output,
-            config: PipelineConfig {
+        let config = if self.low_latency {
+            PipelineConfig {
+                preset: EqPreset::Flat,
+                crossfeed: false,
+                limiter: false,
+            }
+        } else {
+            PipelineConfig {
                 preset: self.preset,
                 crossfeed: self.crossfeed,
                 limiter: self.limiter,
-            },
+            }
+        };
+        let request = CaptureRequest {
+            output,
+            config,
+            low_latency: self.low_latency,
         };
         self.failure_logged = false;
         let handle = SenderHandle::start(request);
@@ -608,30 +621,43 @@ impl eframe::App for SenderApp {
                         card(ui, "音频处理", |ui| {
                             ui.add_enabled_ui(!active, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("均衡预设").color(MUTED));
-                                    egui::ComboBox::from_id_salt("eq_preset")
-                                        .selected_text(self.preset.label())
-                                        .width(150.0)
-                                        .show_ui(ui, |ui| {
-                                            for preset in EqPreset::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.preset,
-                                                    preset,
-                                                    preset.label(),
-                                                );
-                                            }
-                                        });
+                                    ui.checkbox(&mut self.low_latency, "极速直通");
+                                    ui.label(
+                                        RichText::new("关闭全部 DSP，优先最低延迟")
+                                            .size(12.0)
+                                            .color(MUTED),
+                                    );
                                 });
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut self.crossfeed, "耳机串音");
-                                    ui.add_space(12.0);
-                                    ui.checkbox(&mut self.limiter, "防削波限幅");
+                                ui.add_enabled_ui(!self.low_latency, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("均衡预设").color(MUTED));
+                                        egui::ComboBox::from_id_salt("eq_preset")
+                                            .selected_text(self.preset.label())
+                                            .width(150.0)
+                                            .show_ui(ui, |ui| {
+                                                for preset in EqPreset::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.preset,
+                                                        preset,
+                                                        preset.label(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut self.crossfeed, "耳机串音");
+                                        ui.add_space(12.0);
+                                        ui.checkbox(&mut self.limiter, "防削波限幅");
+                                    });
                                 });
                                 ui.label(
-                                    RichText::new(
-                                        "均衡、串音与限幅由 rockbox-dsp 处理。限幅有 3 ms 预读。",
-                                    )
+                                    RichText::new(if self.low_latency {
+                                        "已启用极速直通：不启用均衡、串音和限幅。48 kHz 混音直接发送，其他采样率只做重采样。"
+                                    } else {
+                                        "均衡、串音与限幅由 rockbox-dsp 处理。限幅有 3 ms 预读。"
+                                    })
                                     .size(12.0)
                                     .color(MUTED),
                                 );

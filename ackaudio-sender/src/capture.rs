@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ackaudio_audio::{AudioPipeline, PipelineConfig};
+use ackaudio_audio::{AudioPipeline, OUTPUT_SAMPLE_RATE, PipelineConfig};
 use ackaudio_proto::{
     AUDIO_PACKET_LEN, CHANNELS, FRAMES_PER_PACKET, SAMPLES_PER_PACKET, encode_audio_packet,
 };
@@ -96,6 +96,7 @@ impl OutputTarget {
 pub struct CaptureRequest {
     pub output: OutputTarget,
     pub config: PipelineConfig,
+    pub low_latency: bool,
 }
 
 struct StatusInfo {
@@ -258,7 +259,15 @@ fn run_sender(request: CaptureRequest, shared: &SenderShared) -> Result<(), Stri
     let com = ComGuard::new()?;
     let link = request.output.label();
     // SAFETY: ComGuard 已在本线程初始化 COM，局部变量在调用期间保持存活。
-    let result = unsafe { capture_loop(&mut output, request.config, shared, link) };
+    let result = unsafe {
+        capture_loop(
+            &mut output,
+            request.config,
+            request.low_latency,
+            shared,
+            link,
+        )
+    };
     drop(output);
     drop(com);
     result
@@ -389,6 +398,7 @@ fn send_audio_packet(
 unsafe fn capture_loop(
     output: &mut PacketOutput,
     config: PipelineConfig,
+    low_latency: bool,
     shared: &SenderShared,
     link: &str,
 ) -> Result<(), String> {
@@ -478,7 +488,12 @@ unsafe fn capture_loop(
     // SAFETY: client 与采集接口均已完成初始化。
     unsafe { client.Start() }.map_err(|e| format!("启动音频采集失败: {e}"))?;
 
-    let mut pipeline = AudioPipeline::new(format.sample_rate, config);
+    // 48 kHz 混音在极速直通模式下完全跳过 DSP，只做浮点到 S16 转换。
+    let mut pipeline = if low_latency && format.sample_rate == OUTPUT_SAMPLE_RATE {
+        AudioPipeline::passthrough()
+    } else {
+        AudioPipeline::new(format.sample_rate, config)
+    };
     let mut converter = PcmConverter::new(format.clone());
     let stream_id = random_stream_id();
     let mut sequence = 0u32;
