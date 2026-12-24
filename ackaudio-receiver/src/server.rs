@@ -10,7 +10,7 @@ use ackaudio_proto::{
     FRAMES_PER_PACKET, MAX_AUDIO_PAYLOAD_BYTES, SAMPLES_PER_PACKET, encode_discovery_response,
     parse_audio_packet, parse_discovery_packet, sanitize_name,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 use tokio::time::MissedTickBehavior;
 
@@ -192,11 +192,13 @@ pub fn run(
     shared.stop();
 }
 
-async fn handle_tcp_stream(mut stream: TcpStream, shared: &Shared) {
+async fn handle_tcp_stream(stream: TcpStream, shared: &Shared) {
+    // 一次缓冲多个包，减少 USB 转发高频小包读取的系统调用。
+    let mut reader = BufReader::with_capacity(4096, stream);
     let mut packet = [0u8; AUDIO_PACKET_LEN];
     let mut pcm = [0i16; SAMPLES_PER_PACKET];
     loop {
-        if stream
+        if reader
             .read_exact(&mut packet[..AUDIO_HEADER_LEN])
             .await
             .is_err()
@@ -208,7 +210,7 @@ async fn handle_tcp_stream(mut stream: TcpStream, shared: &Shared) {
             break;
         }
         let total = AUDIO_HEADER_LEN + payload_len;
-        if stream
+        if reader
             .read_exact(&mut packet[AUDIO_HEADER_LEN..total])
             .await
             .is_err()
