@@ -10,7 +10,7 @@ use ackaudio_proto::SAMPLE_RATE;
 const MAX_LOSS_PACKETS: u32 = 20;
 const STREAM_SWITCH_GRACE: Duration = Duration::from_millis(500);
 const ACTIVE_TIMEOUT: Duration = Duration::from_secs(1);
-const MIN_BUFFER_MS: u32 = 15;
+const MIN_BUFFER_MS: u32 = 10;
 const MAX_BUFFER_MS: u32 = 200;
 
 /// 200 ms 目标缓冲最多保存 3 倍帧数，再加一个数据包和隐藏余量。
@@ -359,6 +359,16 @@ mod tests {
         let mut out = vec![0i16; 2];
         ring.pop_into(&mut out);
         assert_eq!(out, [7, 7]);
+    }
+
+    #[test]
+    fn ten_ms_target_starts_after_two_packets() {
+        let mut buf = JitterBuffer::new(10);
+        let mut out = vec![0i16; 240 * 2];
+        push(&mut buf, 0, 0);
+        assert_eq!(buf.try_read(&mut out), None);
+        push(&mut buf, 1, 240);
+        assert_eq!(buf.try_read(&mut out), Some(240));
     }
 
     #[test]

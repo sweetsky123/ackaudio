@@ -51,7 +51,7 @@ impl Shared {
             Instant::now(),
         );
         drop(buffer);
-        self.cv.notify_all();
+        self.cv.notify_one();
     }
 
     pub fn read(&self, out: &mut [i16]) -> usize {
@@ -63,11 +63,10 @@ impl Shared {
             if let Some(frames) = buffer.try_read(out) {
                 return frames;
             }
-            let (guard, _) = self
+            buffer = self
                 .cv
-                .wait_timeout(buffer, Duration::from_millis(50))
+                .wait(buffer)
                 .expect("jitter buffer mutex poisoned while waiting");
-            buffer = guard;
         }
     }
 

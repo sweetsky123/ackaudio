@@ -6,6 +6,7 @@
 mod jitter;
 mod server;
 
+use std::cell::RefCell;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,12 @@ struct Engine {
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+thread_local! {
+    // JNI 读取发生在单个音频线程，复用一个缓冲区，避免每次调用清零 7 KiB。
+    static READ_BUFFER: RefCell<Vec<i16>> =
+        RefCell::new(vec![0; MAX_READ_FRAMES * CHANNELS]);
+}
 
 fn current_shared() -> Option<Arc<Shared>> {
     ENGINE
@@ -147,12 +154,15 @@ pub extern "system" fn Java_com_sweetsky_ackaudio_NativeReceiver_nativeRead<'cal
             if out.len(env)? < required {
                 return Ok(-1);
             }
-            let mut pcm = [0i16; MAX_READ_FRAMES * CHANNELS];
-            let got = shared.read(&mut pcm[..required]);
-            if got > 0 {
-                out.set_region(env, 0, &pcm[..got * CHANNELS])?;
-            }
-            Ok(got as jint)
+            READ_BUFFER.with(|cell| {
+                let mut buffer = cell.borrow_mut();
+                let pcm = &mut buffer[..required];
+                let got = shared.read(pcm);
+                if got > 0 {
+                    out.set_region(env, 0, &pcm[..got * CHANNELS])?;
+                }
+                Ok(got as jint)
+            })
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
