@@ -124,7 +124,7 @@ pub fn encode_audio_packet(
     timestamp_frames: u32,
     pcm: &[i16],
 ) -> Result<usize, ProtocolError> {
-    if pcm.len() > SAMPLES_PER_PACKET || !pcm.len().is_multiple_of(CHANNELS) {
+    if pcm.is_empty() || pcm.len() > SAMPLES_PER_PACKET || !pcm.len().is_multiple_of(CHANNELS) {
         return Err(ProtocolError::BadPayloadLength);
     }
     let payload_bytes = pcm.len() * BYTES_PER_SAMPLE;
@@ -358,5 +358,129 @@ mod tests {
                 .chars()
                 .all(|c| c == '安' || c == '卓' || c == '设' || c == '备')
         );
+    }
+    #[test]
+    fn audio_parser_rejects_invalid_header_fields() {
+        let pcm = vec![0i16; SAMPLES_PER_PACKET];
+        let mut buf = vec![0u8; AUDIO_PACKET_LEN];
+        encode_audio_packet(&mut buf, 1, 1, 0, &pcm).unwrap();
+
+        let mut bad = buf.clone();
+        bad[4] = PROTOCOL_VERSION + 1;
+        assert_eq!(parse_audio_packet(&bad), Err(ProtocolError::BadVersion));
+
+        let mut bad = buf.clone();
+        bad[5] = 9;
+        assert_eq!(parse_audio_packet(&bad), Err(ProtocolError::BadKind));
+
+        let mut bad = buf.clone();
+        bad[7] = 27;
+        assert_eq!(
+            parse_audio_packet(&bad),
+            Err(ProtocolError::BadHeaderLength)
+        );
+
+        let mut zero_frames = buf.clone();
+        zero_frames[20..22].copy_from_slice(&0u16.to_le_bytes());
+        zero_frames[22..24].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            parse_audio_packet(&zero_frames),
+            Err(ProtocolError::BadPayloadLength)
+        );
+
+        let mut too_many_frames = buf.clone();
+        too_many_frames[20..22].copy_from_slice(&((FRAMES_PER_PACKET + 1) as u16).to_le_bytes());
+        assert_eq!(
+            parse_audio_packet(&too_many_frames),
+            Err(ProtocolError::BadPayloadLength)
+        );
+    }
+
+    #[test]
+    fn encoder_and_decoder_enforce_size_boundaries() {
+        let mut buf = vec![0u8; AUDIO_PACKET_LEN];
+        assert_eq!(
+            encode_audio_packet(&mut buf, 1, 1, 0, &[]),
+            Err(ProtocolError::BadPayloadLength)
+        );
+        assert_eq!(
+            encode_audio_packet(&mut buf, 1, 1, 0, &[0i16; 3]),
+            Err(ProtocolError::BadPayloadLength)
+        );
+        assert_eq!(
+            encode_audio_packet(&mut buf, 1, 1, 0, &vec![0i16; SAMPLES_PER_PACKET + 2]),
+            Err(ProtocolError::BadPayloadLength)
+        );
+
+        let pcm = vec![1i16; SAMPLES_PER_PACKET];
+        let len = encode_audio_packet(&mut buf, 1, 1, 0, &pcm).unwrap();
+        let packet = parse_audio_packet(&buf[..len]).unwrap();
+        let mut tiny = [0i16; 8];
+        assert_eq!(
+            packet.decode_pcm(&mut tiny),
+            Err(ProtocolError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn discovery_parser_rejects_malformed_packets() {
+        let mut buf = [0u8; DISCOVERY_PACKET_MAX_LEN];
+        let len = encode_discovery_response(&mut buf, 47_800, "Phone").unwrap();
+
+        let mut bad = buf;
+        bad[4] = PROTOCOL_VERSION + 1;
+        assert_eq!(
+            parse_discovery_packet(&bad[..len]),
+            Err(ProtocolError::BadVersion)
+        );
+
+        let mut bad = buf;
+        bad[5] = 9;
+        assert_eq!(
+            parse_discovery_packet(&bad[..len]),
+            Err(ProtocolError::BadKind)
+        );
+
+        let mut bad = buf;
+        bad[8] = (MAX_DEVICE_NAME_BYTES + 1) as u8;
+        assert_eq!(
+            parse_discovery_packet(&bad[..len]),
+            Err(ProtocolError::NameTooLong)
+        );
+
+        assert_eq!(
+            parse_discovery_packet(&buf[..DISCOVERY_HEADER_LEN + 2]),
+            Err(ProtocolError::TooShort)
+        );
+        assert_eq!(
+            parse_discovery_packet(&buf[..DISCOVERY_HEADER_LEN - 1]),
+            Err(ProtocolError::TooShort)
+        );
+
+        let mut bad_utf8 = buf;
+        bad_utf8[8] = 2;
+        bad_utf8[DISCOVERY_HEADER_LEN] = 0xff;
+        bad_utf8[DISCOVERY_HEADER_LEN + 1] = 0xfe;
+        assert_eq!(
+            parse_discovery_packet(&bad_utf8[..DISCOVERY_HEADER_LEN + 2]),
+            Err(ProtocolError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn discovery_name_boundary_is_exact() {
+        let exact = "a".repeat(MAX_DEVICE_NAME_BYTES);
+        assert_eq!(sanitize_name(&exact), exact);
+        let mut buf = [0u8; DISCOVERY_PACKET_MAX_LEN];
+        let len = encode_discovery_response(&mut buf, 47_800, &exact).unwrap();
+        assert_eq!(len, DISCOVERY_PACKET_MAX_LEN);
+        assert_eq!(
+            parse_discovery_packet(&buf[..len]),
+            Ok(DiscoveryPacket::Response {
+                data_port: 47_800,
+                name: &exact
+            })
+        );
+        assert!(!sanitize_name("a\u{0000}b\n").contains('\n'));
     }
 }
