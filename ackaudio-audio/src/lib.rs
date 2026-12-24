@@ -272,6 +272,17 @@ mod tests {
         assert_eq!(out, input);
         pipeline.flush();
         assert_eq!(pipeline.output_rate(), OUTPUT_SAMPLE_RATE);
+        assert!(pipeline.is_passthrough());
+    }
+
+    #[test]
+    fn passthrough_handles_empty_and_extreme_samples() {
+        let mut pipeline = AudioPipeline::passthrough();
+        let mut out = vec![7i16; 4];
+        pipeline.process(&[i16::MIN, i16::MAX, 0, -1], &mut out);
+        assert_eq!(out, vec![i16::MIN, i16::MAX, 0, -1]);
+        pipeline.process(&[], &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
